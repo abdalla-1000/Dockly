@@ -133,11 +133,14 @@ Copy-Item -Force $outExe (Join-Path $shareDir "Dockly.exe")
 Copy-Item -Force $psPath (Join-Path $shareDir "WaterDroplet.ps")
 $srcIcons = Join-Path $dir "icons"
 $dstIcons = Join-Path $shareDir "icons"
+if (Test-Path $dstIcons) { Remove-Item -Recurse -Force $dstIcons }
 if (Test-Path $srcIcons) {
     New-Item -ItemType Directory -Force -Path $dstIcons | Out-Null
     Get-ChildItem -Path $srcIcons -File | Copy-Item -Force -Destination $dstIcons
 }
 $srcThemes = Join-Path $dir "themes"
+$dstThemes = Join-Path $shareDir "themes"
+if (Test-Path $dstThemes) { Remove-Item -Recurse -Force $dstThemes }
 if (Test-Path $srcThemes) {
     Copy-Item -Recurse -Force $srcThemes $shareDir
 }
@@ -172,9 +175,10 @@ Features:
 - 5 switchable themes: Glass, Frost, Stone, Crystal, and Brass.
 
 Uninstall / Clean Removal:
-- Run uninstall.ps1 in PowerShell to stop Dockly.exe and remove its Scheduled
-  Tasks, Run registry values, and Explorer context menu entries before deleting
-  this folder.
+- Run the following command in PowerShell inside this folder to stop Dockly.exe
+  and remove its Scheduled Tasks, Run registry values, and Explorer context
+  menu entries before deleting the folder:
+  powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 '@
 [System.IO.File]::WriteAllText((Join-Path $shareDir "README.txt"), $readmeTxt, [System.Text.UTF8Encoding]::new($false))
 
@@ -213,8 +217,8 @@ $ctxKeys = @(
     "HKCU:\Software\Classes\EdgeDockSendMenu"
 )
 foreach ($k in $ctxKeys) {
-    if (Test-Path $k) {
-        Remove-Item -Path $k -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $k) {
+        Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction SilentlyContinue
         Write-Output "Removed context menu key: $k"
     }
 }

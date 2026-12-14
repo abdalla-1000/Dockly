@@ -69,7 +69,7 @@ Switch themes on the fly from the Control Center header (`Glass` · `Frost` · `
 To cleanly stop Dockly and remove its Windows Scheduled Task, Run registry entry, and Explorer right-click context menu keys before deleting the folder, run **`uninstall.ps1`** (included inside the extracted folder) in PowerShell:
 
 ```powershell
-.\uninstall.ps1
+powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 ```
 
 ---

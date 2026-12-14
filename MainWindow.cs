@@ -1495,8 +1495,7 @@ namespace EdgeDock
             {
                 return true;
             }
-            if (trimmed.StartsWith(@"\\", StringComparison.Ordinal) ||
-                trimmed.StartsWith("//", StringComparison.Ordinal))
+            if (IconExtractor.IsUncPath(trimmed))
             {
                 return false;
             }
@@ -1506,7 +1505,7 @@ namespace EdgeDock
         private void LaunchDirectAction(string directActionPath)
         {
             if (!IsAllowedDirectActionPath(directActionPath)) return;
-            LaunchItem(directActionPath);
+            LaunchItem(directActionPath.Trim().Trim('"'));
         }
 
         private void LaunchItem(string localPath)

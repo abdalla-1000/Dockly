@@ -274,7 +274,14 @@ namespace EdgeDock
                     {
                         try
                         {
-                            Process.Start("explorer.exe", "\"" + AppDomain.CurrentDomain.BaseDirectory + "\"");
+                            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+                            string rootDir = Path.GetPathRoot(baseDir);
+                            if (!string.IsNullOrEmpty(baseDir) &&
+                                !string.Equals(baseDir, rootDir, StringComparison.OrdinalIgnoreCase))
+                            {
+                                baseDir = baseDir.TrimEnd('\\', '/');
+                            }
+                            Process.Start("explorer.exe", "\"" + baseDir + "\"");
                         }
                         catch { }
                     };

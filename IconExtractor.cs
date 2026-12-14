@@ -103,8 +103,18 @@ namespace EdgeDock
                    path.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
         }
 
+        public static bool IsUncPath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            string normalized = path.Trim().Trim('"').Trim().Replace('/', '\\');
+            return normalized.StartsWith(@"\\", StringComparison.Ordinal);
+        }
+
         public static BitmapSource GetIcon(string path, string customIconPath)
         {
+            if (IsUncPath(customIconPath)) customIconPath = null;
+            if (IsUncPath(path)) return null;
+
             string lookupKey = !string.IsNullOrWhiteSpace(customIconPath) ? customIconPath : path;
             if (string.IsNullOrWhiteSpace(lookupKey)) return null;
 
@@ -135,6 +145,7 @@ namespace EdgeDock
                 else
                 {
                     string resolved = ResolveTargetPath(path);
+                    if (string.IsNullOrWhiteSpace(resolved) || IsUncPath(resolved)) return null;
 
                     if (resolved.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) && File.Exists(resolved))
                     {
@@ -179,6 +190,7 @@ namespace EdgeDock
 
         private static BitmapSource TryExtractShortcutIcon(string lnkPath)
         {
+            if (IsUncPath(lnkPath)) return null;
             try
             {
                 Type shellType = Type.GetTypeFromProgID("WScript.Shell");
@@ -202,14 +214,14 @@ namespace EdgeDock
                     }
                 }
 
-                if (!string.IsNullOrWhiteSpace(iconFile) && File.Exists(iconFile))
+                if (!string.IsNullOrWhiteSpace(iconFile) && !IsUncPath(iconFile) && File.Exists(iconFile))
                 {
                     BitmapSource img = LoadFromImageOrIconFile(iconFile, iconIndex);
                     if (img != null) return img;
                 }
 
                 // Extract target icon directly first so .lnk shortcuts have NO shortcut arrow overlay
-                if (!string.IsNullOrWhiteSpace(target))
+                if (!string.IsNullOrWhiteSpace(target) && !IsUncPath(target))
                 {
                     if (Directory.Exists(target))
                     {
@@ -247,8 +259,7 @@ namespace EdgeDock
         public static BitmapSource TryExtractFolderCustomIcon(string folderPath)
         {
             if (string.IsNullOrWhiteSpace(folderPath) ||
-                folderPath.StartsWith(@"\\", StringComparison.Ordinal) ||
-                folderPath.StartsWith("//", StringComparison.Ordinal) ||
+                IsUncPath(folderPath) ||
                 !Directory.Exists(folderPath)) return null;
             try
             {
@@ -294,16 +305,14 @@ namespace EdgeDock
 
                 if (string.IsNullOrWhiteSpace(iconFile)) return null;
                 iconFile = Environment.ExpandEnvironmentVariables(iconFile.Trim().Trim('"'));
-                if (iconFile.StartsWith(@"\\", StringComparison.Ordinal) ||
-                    iconFile.StartsWith("//", StringComparison.Ordinal))
+                if (IsUncPath(iconFile))
                 {
                     return null;
                 }
                 if (!Path.IsPathRooted(iconFile))
                 {
                     iconFile = Path.Combine(folderPath, iconFile);
-                    if (iconFile.StartsWith(@"\\", StringComparison.Ordinal) ||
-                        iconFile.StartsWith("//", StringComparison.Ordinal))
+                    if (IsUncPath(iconFile))
                     {
                         return null;
                     }
@@ -455,6 +464,7 @@ namespace EdgeDock
         {
             if (string.IsNullOrWhiteSpace(path)) return path;
             string trimmed = path.Trim().Trim('"');
+            if (IsUncPath(trimmed)) return string.Empty;
 
             if (trimmed.StartsWith("ms-settings:", StringComparison.OrdinalIgnoreCase))
             {
