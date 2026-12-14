@@ -3,11 +3,23 @@ using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
 
 namespace EdgeDock
 {
+    internal sealed class WpfWin32Window : System.Windows.Forms.IWin32Window
+    {
+        private readonly IntPtr _handle;
+
+        public WpfWin32Window(Window wpfWindow)
+        {
+            _handle = wpfWindow != null ? new WindowInteropHelper(wpfWindow).Handle : IntPtr.Zero;
+        }
+
+        public IntPtr Handle { get { return _handle; } }
+    }
     public static class DialogTheme
     {
         public static Brush CardBg()
@@ -102,12 +114,22 @@ namespace EdgeDock
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             ShowInTaskbar = false;
 
+            SourceInitialized += delegate
+            {
+                if (Owner != null) Topmost = false;
+            };
+
             KeyDown += delegate(object s, KeyEventArgs e)
             {
                 if (e.Key == Key.Escape)
                 {
                     DialogResult = false;
                     Close();
+                }
+                else if (e.Key == Key.Enter && Keyboard.FocusedElement == _urlBox)
+                {
+                    e.Handled = true;
+                    AddUrl();
                 }
             };
 
@@ -129,7 +151,10 @@ namespace EdgeDock
             };
             root.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
-                if (e.ButtonState == MouseButtonState.Pressed) DragMove();
+                if (e.ButtonState == MouseButtonState.Pressed)
+                {
+                    try { DragMove(); } catch { }
+                }
             };
 
             StackPanel stack = new StackPanel();
@@ -167,6 +192,7 @@ namespace EdgeDock
                 Margin = new Thickness(0, 0, 0, 5)
             });
             _nameBox = DialogTheme.CreateTextBox("");
+            _nameBox.MaxLength = 120;
             _nameBox.Margin = new Thickness(0, 0, 0, 12);
             stack.Children.Add(_nameBox);
 
@@ -201,6 +227,7 @@ namespace EdgeDock
             urlRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             _urlBox = DialogTheme.CreateTextBox("https://");
+            _urlBox.MaxLength = 2048;
             _urlBox.Margin = new Thickness(0, 0, 8, 0);
             Grid.SetColumn(_urlBox, 0);
             urlRow.Children.Add(_urlBox);
@@ -224,7 +251,7 @@ namespace EdgeDock
                 ofd.InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
                 ofd.DereferenceLinks = false; // Keep .lnk path + PWA args + .ico intact!
                 ofd.Filter = "All Files (*.*)|*.*|Shortcuts (*.lnk)|*.lnk|Programs (*.exe;*.bat)|*.exe;*.bat";
-                if (ofd.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+                if (ofd.ShowDialog(new WpfWin32Window(this)) == System.Windows.Forms.DialogResult.OK)
                 {
                     _pickedPath = ofd.FileName;
                     string name = string.IsNullOrWhiteSpace(_nameBox.Text)
@@ -243,7 +270,7 @@ namespace EdgeDock
             {
                 fbd.Description = "Select a folder to add";
                 fbd.SelectedPath = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-                if (fbd.ShowDialog() == System.Windows.Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(fbd.SelectedPath))
+                if (fbd.ShowDialog(new WpfWin32Window(this)) == System.Windows.Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(fbd.SelectedPath))
                 {
                     _pickedPath = fbd.SelectedPath;
                     string name = string.IsNullOrWhiteSpace(_nameBox.Text)
@@ -261,7 +288,7 @@ namespace EdgeDock
             string url = (_urlBox.Text ?? "").Trim();
             if (string.IsNullOrWhiteSpace(url) || url == "https://")
             {
-                MessageBox.Show("Please enter a valid website URL.", "Dockly", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(this, "Please enter a valid website URL.", "Dockly", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
             if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
@@ -334,12 +361,22 @@ namespace EdgeDock
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             ShowInTaskbar = false;
 
+            SourceInitialized += delegate
+            {
+                if (Owner != null) Topmost = false;
+            };
+
             KeyDown += delegate(object s, KeyEventArgs e)
             {
                 if (e.Key == Key.Escape)
                 {
                     DialogResult = false;
                     Close();
+                }
+                else if (e.Key == Key.Enter)
+                {
+                    e.Handled = true;
+                    Submit();
                 }
             };
 
@@ -361,7 +398,10 @@ namespace EdgeDock
             };
             root.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
-                if (e.ButtonState == MouseButtonState.Pressed) DragMove();
+                if (e.ButtonState == MouseButtonState.Pressed)
+                {
+                    try { DragMove(); } catch { }
+                }
             };
 
             StackPanel stack = new StackPanel();
@@ -398,6 +438,7 @@ namespace EdgeDock
                 Margin = new Thickness(0, 0, 0, 5)
             });
             _nameBox = DialogTheme.CreateTextBox("");
+            _nameBox.MaxLength = 120;
             _nameBox.Margin = new Thickness(0, 0, 0, 12);
             stack.Children.Add(_nameBox);
 
@@ -435,8 +476,9 @@ namespace EdgeDock
                         VerticalAlignment = VerticalAlignment.Center
                     }
                 };
-                gb.MouseLeftButtonUp += delegate
+                gb.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
                 {
+                    e.Handled = true;
                     _selectedGlyph = g;
                     for (int k = 0; k < glyphBorders.Length; k++)
                     {
@@ -479,8 +521,9 @@ namespace EdgeDock
                     BorderBrush = Brushes.White,
                     Cursor = Cursors.Hand
                 };
-                cb.MouseLeftButtonUp += delegate
+                cb.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
                 {
+                    e.Handled = true;
                     _selectedAccent = hex;
                     for (int k = 0; k < colorBorders.Length; k++)
                     {
@@ -521,7 +564,7 @@ namespace EdgeDock
             {
                 fbd.Description = "Select folder to mirror in this category";
                 fbd.SelectedPath = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-                if (fbd.ShowDialog() == System.Windows.Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(fbd.SelectedPath))
+                if (fbd.ShowDialog(new WpfWin32Window(this)) == System.Windows.Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(fbd.SelectedPath))
                 {
                     _linkedFolder = fbd.SelectedPath;
                     _folderLabel.Text = "Linked: " + _linkedFolder;
@@ -538,7 +581,7 @@ namespace EdgeDock
             string name = (_nameBox.Text ?? "").Trim();
             if (string.IsNullOrWhiteSpace(name))
             {
-                MessageBox.Show("Please enter a name.", "Dockly", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(this, "Please enter a name.", "Dockly", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
 
@@ -571,6 +614,11 @@ namespace EdgeDock
             Topmost = true;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             ShowInTaskbar = false;
+
+            SourceInitialized += delegate
+            {
+                if (Owner != null) Topmost = false;
+            };
 
             KeyDown += delegate(object s, KeyEventArgs e)
             {
@@ -614,6 +662,7 @@ namespace EdgeDock
             });
 
             _box = DialogTheme.CreateTextBox(currentName);
+            _box.MaxLength = 120;
             _box.Margin = new Thickness(0, 0, 0, 12);
             stack.Children.Add(_box);
 

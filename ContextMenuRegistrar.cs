@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using Microsoft.Win32;
@@ -42,15 +43,40 @@ namespace EdgeDock
             }
         }
 
+        private static string _lastSyncSignature;
+
         public static void Sync(DockConfig config, string exePath)
         {
             if (string.IsNullOrWhiteSpace(exePath)) return;
 
             DockConfig effectiveConfig = config != null ? config : ConfigStore.LoadOrCreate();
+            string sig = BuildSyncSignature(effectiveConfig, exePath);
+            if (IsEnabled() && string.Equals(sig, _lastSyncSignature, StringComparison.Ordinal))
+            {
+                return;
+            }
+
             string icoPath = EnsureContextIcon(exePath);
 
             SyncVerbTree(effectiveConfig, exePath, icoPath, SendShellVerbKeyName, SendSubMenuKeyName, "Send to Dockly", "--move-to-category");
             SyncVerbTree(effectiveConfig, exePath, icoPath, ShellVerbKeyName, SubMenuKeyName, "Make a shortcut in Dockly", "--shortcut-to-category");
+            _lastSyncSignature = sig;
+        }
+
+        private static string BuildSyncSignature(DockConfig config, string exePath)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append(exePath ?? string.Empty);
+            if (config != null && config.Categories != null)
+            {
+                for (int i = 0; i < config.Categories.Count; i++)
+                {
+                    DockCategory cat = config.Categories[i];
+                    if (cat == null || !string.IsNullOrWhiteSpace(cat.DirectActionPath)) continue;
+                    sb.Append('|').Append(cat.Id ?? string.Empty).Append(':').Append(cat.Name ?? string.Empty);
+                }
+            }
+            return sb.ToString();
         }
 
         private static void SyncVerbTree(
@@ -98,7 +124,7 @@ namespace EdgeDock
                     if (!string.IsNullOrWhiteSpace(cat.DirectActionPath)) continue;
 
                     string catId = string.IsNullOrWhiteSpace(cat.Id) ? ("cat" + i) : cat.Id;
-                    string safeId = SanitizeKeyName(catId);
+                    string safeId = GetCategoryToken(catId);
                     string subKeyName = order.ToString("D2") + "_" + safeId;
                     order++;
 
@@ -205,6 +231,10 @@ namespace EdgeDock
             {
                 return false;
             }
+            if (normalizedPath.Length == 2 && char.IsLetter(normalizedPath[0]) && normalizedPath[1] == ':')
+            {
+                normalizedPath += "\\";
+            }
 
             DockConfig config = ConfigStore.LoadOrCreate();
             if (config == null || config.Categories == null)
@@ -218,6 +248,7 @@ namespace EdgeDock
                 DockCategory cat = config.Categories[i];
                 if (cat != null &&
                     (string.Equals(cat.Id, categoryId, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(GetCategoryToken(cat.Id), categoryId, StringComparison.OrdinalIgnoreCase) ||
                      string.Equals(SanitizeKeyName(cat.Id), categoryId, StringComparison.OrdinalIgnoreCase)))
                 {
                     matched = cat;
@@ -291,7 +322,7 @@ namespace EdgeDock
 
             try
             {
-                string configDir = Path.GetDirectoryName(ConfigStore.GetConfigPath());
+                string configDir = ConfigStore.GetStateDirectory();
                 if (!string.IsNullOrEmpty(configDir))
                 {
                     string markerPath = Path.Combine(configDir, ".last_added.txt");
@@ -361,15 +392,36 @@ namespace EdgeDock
 
         private static void MoveDirectorySafe(string src, string dest)
         {
-            string srcRoot = Path.GetPathRoot(Path.GetFullPath(src));
-            string dstRoot = Path.GetPathRoot(Path.GetFullPath(dest));
+            string fullSrc = Path.GetFullPath(src).TrimEnd('\\', '/');
+            string fullDest = Path.GetFullPath(dest).TrimEnd('\\', '/');
+            string srcRoot = Path.GetPathRoot(fullSrc);
+            string dstRoot = Path.GetPathRoot(fullDest);
+
+            if (!string.IsNullOrEmpty(srcRoot) &&
+                string.Equals(fullSrc, srcRoot.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("Cannot move a drive root.");
+            }
+            if (fullDest.StartsWith(fullSrc + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("Cannot move a directory into itself.");
+            }
+
             if (string.Equals(srcRoot, dstRoot, StringComparison.OrdinalIgnoreCase))
             {
                 Directory.Move(src, dest);
             }
             else
             {
-                CopyDirectoryRecursive(src, dest);
+                try
+                {
+                    CopyDirectoryRecursive(src, dest);
+                }
+                catch
+                {
+                    try { if (Directory.Exists(dest)) Directory.Delete(dest, true); } catch { }
+                    throw;
+                }
                 Directory.Delete(src, true);
             }
         }
@@ -379,10 +431,20 @@ namespace EdgeDock
             Directory.CreateDirectory(destDir);
             foreach (string file in Directory.GetFiles(srcDir))
             {
+                try
+                {
+                    if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) continue;
+                }
+                catch { continue; }
                 File.Copy(file, Path.Combine(destDir, Path.GetFileName(file)), false);
             }
             foreach (string sub in Directory.GetDirectories(srcDir))
             {
+                try
+                {
+                    if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0) continue;
+                }
+                catch { continue; }
                 CopyDirectoryRecursive(sub, Path.Combine(destDir, Path.GetFileName(sub)));
             }
         }
@@ -421,7 +483,18 @@ namespace EdgeDock
             }
 
             string iconsDir = Path.Combine(appDir, "icons");
-            Directory.CreateDirectory(iconsDir);
+            try
+            {
+                Directory.CreateDirectory(iconsDir);
+                string probe = Path.Combine(iconsDir, ".ico_probe_" + Guid.NewGuid().ToString("N") + ".tmp");
+                File.WriteAllText(probe, "1");
+                File.Delete(probe);
+            }
+            catch
+            {
+                iconsDir = Path.Combine(ConfigStore.GetStateDirectory(), "icons");
+                try { Directory.CreateDirectory(iconsDir); } catch { }
+            }
 
             string icoPath = Path.Combine(iconsDir, "context_dock.ico");
             if (File.Exists(icoPath))
@@ -512,6 +585,32 @@ namespace EdgeDock
             path.AddArc(x, y + height - d, d, d, 90, 90);
             path.CloseFigure();
             return path;
+        }
+
+        private static string GetCategoryToken(string rawId)
+        {
+            string input = rawId ?? string.Empty;
+            string prefix = SanitizeKeyName(input);
+            if (prefix.Length > 24) prefix = prefix.Substring(0, 24);
+
+            string hashHex = "00000000";
+            try
+            {
+                using (SHA256 sha = SHA256.Create())
+                {
+                    byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(input));
+                    StringBuilder hb = new StringBuilder(8);
+                    for (int i = 0; i < 4 && i < hash.Length; i++)
+                    {
+                        hb.Append(hash[i].ToString("x2"));
+                    }
+                    hashHex = hb.ToString();
+                }
+            }
+            catch
+            {
+            }
+            return prefix + "_" + hashHex;
         }
 
         private static string SanitizeKeyName(string raw)

@@ -88,7 +88,7 @@ namespace EdgeDock
             uint sfgaoIn,
             out uint psfgaoOut);
 
-        [DllImport("shell32.dll")]
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
         private static extern IntPtr SHGetFileInfo(
             IntPtr pidl,
             uint dwFileAttributes,
@@ -106,7 +106,20 @@ namespace EdgeDock
         public static bool IsUncPath(string path)
         {
             if (string.IsNullOrWhiteSpace(path)) return false;
-            string normalized = path.Trim().Trim('"').Trim().Replace('/', '\\');
+            string cleaned = path.Trim().Trim('"').Trim();
+            if (cleaned.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
+            {
+                string rest = cleaned.Substring(5).Replace('/', '\\');
+                if (rest.StartsWith(@"\\", StringComparison.Ordinal))
+                {
+                    if (rest.Length >= 5 && rest[2] == '\\' && char.IsLetter(rest[3]) && rest[4] == ':')
+                    {
+                        return false;
+                    }
+                    return true;
+                }
+            }
+            string normalized = cleaned.Replace('/', '\\');
             return normalized.StartsWith(@"\\", StringComparison.Ordinal);
         }
 
@@ -149,7 +162,9 @@ namespace EdgeDock
 
                     if (resolved.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) && File.Exists(resolved))
                     {
-                        result = TryExtractShortcutIcon(resolved);
+                        bool blockedByUnc;
+                        result = TryExtractShortcutIcon(resolved, out blockedByUnc);
+                        if (blockedByUnc) return null;
                     }
 
                     if (result == null && Directory.Exists(resolved))
@@ -188,15 +203,24 @@ namespace EdgeDock
             return result;
         }
 
-        private static BitmapSource TryExtractShortcutIcon(string lnkPath)
+        private static BitmapSource TryExtractShortcutIcon(string lnkPath, out bool blockedByUnc)
         {
-            if (IsUncPath(lnkPath)) return null;
+            blockedByUnc = false;
+            if (IsUncPath(lnkPath))
+            {
+                blockedByUnc = true;
+                return null;
+            }
+            object shellObj = null;
+            object shortcutObj = null;
             try
             {
                 Type shellType = Type.GetTypeFromProgID("WScript.Shell");
                 if (shellType == null) return null;
-                dynamic shell = Activator.CreateInstance(shellType);
-                dynamic shortcut = shell.CreateShortcut(lnkPath);
+                shellObj = Activator.CreateInstance(shellType);
+                dynamic shell = shellObj;
+                shortcutObj = shell.CreateShortcut(lnkPath);
+                dynamic shortcut = shortcutObj;
                 string iconLoc = shortcut.IconLocation as string;
                 string target = shortcut.TargetPath as string;
 
@@ -214,14 +238,25 @@ namespace EdgeDock
                     }
                 }
 
-                if (!string.IsNullOrWhiteSpace(iconFile) && !IsUncPath(iconFile) && File.Exists(iconFile))
+                if (!string.IsNullOrWhiteSpace(iconFile) && IsUncPath(iconFile))
+                {
+                    blockedByUnc = true;
+                    return null;
+                }
+                if (!string.IsNullOrWhiteSpace(target) && IsUncPath(target))
+                {
+                    blockedByUnc = true;
+                    return null;
+                }
+
+                if (!string.IsNullOrWhiteSpace(iconFile) && File.Exists(iconFile))
                 {
                     BitmapSource img = LoadFromImageOrIconFile(iconFile, iconIndex);
                     if (img != null) return img;
                 }
 
                 // Extract target icon directly first so .lnk shortcuts have NO shortcut arrow overlay
-                if (!string.IsNullOrWhiteSpace(target) && !IsUncPath(target))
+                if (!string.IsNullOrWhiteSpace(target))
                 {
                     if (Directory.Exists(target))
                     {
@@ -252,6 +287,17 @@ namespace EdgeDock
             catch
             {
                 // Ignore COM errors and fall through
+            }
+            finally
+            {
+                if (shortcutObj != null && Marshal.IsComObject(shortcutObj))
+                {
+                    try { Marshal.FinalReleaseComObject(shortcutObj); } catch { }
+                }
+                if (shellObj != null && Marshal.IsComObject(shellObj))
+                {
+                    try { Marshal.FinalReleaseComObject(shellObj); } catch { }
+                }
             }
             return null;
         }
@@ -332,6 +378,7 @@ namespace EdgeDock
         public static void ApplyFolderCustomIcon(string folderPath, string sourceIconPath)
         {
             if (string.IsNullOrWhiteSpace(folderPath) || string.IsNullOrWhiteSpace(sourceIconPath)) return;
+            if (IsUncPath(folderPath) || IsUncPath(sourceIconPath)) return;
             if (!Directory.Exists(folderPath) || !File.Exists(sourceIconPath)) return;
 
             try
@@ -496,9 +543,12 @@ namespace EdgeDock
                     foreach (string d in dirs)
                     {
                         if (string.IsNullOrWhiteSpace(d)) continue;
+                        string trimmedDir = d.Trim();
+                        if (IsUncPath(trimmedDir)) continue;
                         try
                         {
-                            string candidate = Path.Combine(d.Trim(), trimmed);
+                            string candidate = Path.Combine(trimmedDir, trimmed);
+                            if (IsUncPath(candidate)) continue;
                             if (File.Exists(candidate)) return candidate;
                         }
                         catch { }
@@ -543,8 +593,15 @@ namespace EdgeDock
                 if (hr == 0 && imgList != null)
                 {
                     IntPtr hIcon = IntPtr.Zero;
-                    int hrIcon = imgList.GetIcon(iIcon, ILD_TRANSPARENT, ref hIcon);
-                    Marshal.ReleaseComObject(imgList);
+                    int hrIcon;
+                    try
+                    {
+                        hrIcon = imgList.GetIcon(iIcon, ILD_TRANSPARENT, ref hIcon);
+                    }
+                    finally
+                    {
+                        try { Marshal.ReleaseComObject(imgList); } catch { }
+                    }
                     if (hrIcon == 0 && hIcon != IntPtr.Zero)
                     {
                         try

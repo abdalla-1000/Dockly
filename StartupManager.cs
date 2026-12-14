@@ -82,9 +82,9 @@ namespace EdgeDock
             }
             else
             {
-                TryDeleteFastLogonTask(appName);
-                DeleteLegacyRunValue(appName);
-                return true;
+                bool taskOk = TryDeleteFastLogonTask(appName);
+                bool runOk = DeleteLegacyRunValue(appName);
+                return taskOk && runOk;
             }
         }
 
@@ -130,7 +130,11 @@ namespace EdgeDock
                 dynamic regInfo = regInfoObj;
                 regInfo.Description = appName + " Fast Logon Startup";
 
-                string userId = WindowsIdentity.GetCurrent().Name;
+                string userId;
+                using (WindowsIdentity id = WindowsIdentity.GetCurrent())
+                {
+                    userId = id != null ? id.Name : Environment.UserName;
+                }
                 principalObj = td.Principal;
                 dynamic principal = principalObj;
                 principal.UserId = userId;
@@ -160,7 +164,8 @@ namespace EdgeDock
                 dynamic actions = actionsObj;
                 actionObj = actions.Create(0); // TASK_ACTION_EXEC
                 dynamic action = actionObj;
-                action.Path = exePath;
+                string cleanExe = (exePath ?? string.Empty).Replace("\"", string.Empty);
+                action.Path = "\"" + cleanExe + "\"";
                 action.Arguments = "--autostart";
                 string workDir = Path.GetDirectoryName(exePath);
                 if (!string.IsNullOrEmpty(workDir))
@@ -199,14 +204,14 @@ namespace EdgeDock
             }
         }
 
-        private static void TryDeleteFastLogonTask(string appName)
+        private static bool TryDeleteFastLogonTask(string appName)
         {
             object serviceObj = null;
             object rootObj = null;
             try
             {
                 Type svcType = Type.GetTypeFromProgID("Schedule.Service");
-                if (svcType == null) return;
+                if (svcType == null) return true;
 
                 serviceObj = Activator.CreateInstance(svcType);
                 dynamic service = serviceObj;
@@ -215,10 +220,20 @@ namespace EdgeDock
                 rootObj = service.GetFolder("\\");
                 dynamic root = rootObj;
                 root.DeleteTask(GetTaskName(appName), 0);
+                return true;
+            }
+            catch (FileNotFoundException)
+            {
+                return true;
+            }
+            catch (COMException ex)
+            {
+                if ((uint)ex.ErrorCode == 0x80070002) return true; // ERROR_FILE_NOT_FOUND
+                return false;
             }
             catch
             {
-                // Ignore missing task or COM errors during removal
+                return false;
             }
             finally
             {
@@ -247,10 +262,11 @@ namespace EdgeDock
         {
             try
             {
+                string cleanExe = (exePath ?? string.Empty).Replace("\"", string.Empty);
                 using (RegistryKey key = Registry.CurrentUser.CreateSubKey(RunKeyPath))
                 {
                     if (key == null) return false;
-                    key.SetValue(appName, "\"" + exePath + "\"", RegistryValueKind.String);
+                    key.SetValue(appName, "\"" + cleanExe + "\" --autostart", RegistryValueKind.String);
                     return true;
                 }
             }
@@ -260,7 +276,7 @@ namespace EdgeDock
             }
         }
 
-        private static void DeleteLegacyRunValue(string appName)
+        private static bool DeleteLegacyRunValue(string appName)
         {
             try
             {
@@ -271,10 +287,11 @@ namespace EdgeDock
                         key.DeleteValue(appName, false);
                     }
                 }
+                return true;
             }
             catch
             {
-                // Ignore cleanup failure
+                return false;
             }
         }
 

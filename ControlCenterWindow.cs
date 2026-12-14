@@ -31,6 +31,8 @@ namespace EdgeDock
         private string _editingCategoryId;
         private bool _isOrbTabSelected;
         private bool _suppressToggleEvents;
+        private bool _isModalOpen;
+        private bool _pendingRefresh;
 
         // Palette constants (Gemini / Antigravity clean minimal obsidian aesthetic)
         private static readonly Color ColBaseBg = Color.FromRgb(0x0E, 0x0F, 0x13);
@@ -187,6 +189,11 @@ namespace EdgeDock
                 }
             };
 
+            Activated += delegate
+            {
+                SyncFooterCheckboxes();
+            };
+
             BuildLayout();
             BuildDarkScrollBarStyle();
             RefreshFromDisk();
@@ -196,6 +203,13 @@ namespace EdgeDock
 
         public void RefreshFromDisk()
         {
+            if (_isModalOpen)
+            {
+                _pendingRefresh = true;
+                return;
+            }
+            _pendingRefresh = false;
+
             _config = ConfigStore.LoadOrCreate();
             if (_config == null) _config = new DockConfig();
             if (_config.Categories == null) _config.Categories = new List<DockCategory>();
@@ -217,6 +231,8 @@ namespace EdgeDock
                 CancelCategoryEdit();
             }
 
+            UpdateThemeSwitcherVisuals();
+            SyncFooterCheckboxes();
             RebuildCategoriesList();
             RebuildRightColumn();
         }
@@ -943,8 +959,19 @@ namespace EdgeDock
             if (_config == null) return;
             _config.DockTheme = string.IsNullOrWhiteSpace(themeId) ? "liquid-glass" : themeId.Trim().ToLowerInvariant();
             UpdateThemeSwitcherVisuals();
-            ConfigStore.Save(_config);
-            if (_onConfigSaved != null) _onConfigSaved();
+            try
+            {
+                ConfigStore.Save(_config);
+                if (_onConfigSaved != null) _onConfigSaved();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "Could not save theme:\n" + ex.Message, _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            finally
+            {
+                SyncFooterCheckboxes();
+            }
         }
 
         private Border BuildFooterBar()
@@ -1019,6 +1046,7 @@ namespace EdgeDock
             showDockBtn.Click += delegate
             {
                 if (_onShowDock != null) _onShowDock();
+                SyncFooterCheckboxes();
             };
             rightFooter.Children.Add(showDockBtn);
 
@@ -1062,25 +1090,39 @@ namespace EdgeDock
         private void OnStartupToggled(bool enabled)
         {
             if (_suppressToggleEvents || _setStartupEnabled == null) return;
-            bool ok = _setStartupEnabled(enabled);
-            if (!ok)
+            try
             {
-                _suppressToggleEvents = true;
-                try
+                bool ok = _setStartupEnabled(enabled);
+                if (!ok)
                 {
-                    _startupCheckBox.IsChecked = _getStartupEnabled != null && _getStartupEnabled();
+                    MessageBox.Show(this, "Could not update Windows startup setting.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
                 }
-                finally
-                {
-                    _suppressToggleEvents = false;
-                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "Could not update Windows startup setting:\n" + ex.Message, _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            finally
+            {
+                SyncFooterCheckboxes();
             }
         }
 
         private void OnContextMenuToggled(bool enabled)
         {
             if (_suppressToggleEvents || _setContextMenuEnabled == null) return;
-            _setContextMenuEnabled(enabled);
+            try
+            {
+                _setContextMenuEnabled(enabled);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "Could not update Explorer context menu:\n" + ex.Message, _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            finally
+            {
+                SyncFooterCheckboxes();
+            }
         }
 
         private void RebuildCategoriesList()
@@ -1341,14 +1383,11 @@ namespace EdgeDock
                 };
                 tile.MouseLeftButtonUp += delegate
                 {
-                    try
+                    string err;
+                    if (!LaunchGuard.TryLaunch(item.Path, out err) && !string.IsNullOrEmpty(err))
                     {
-                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(item.Path)
-                        {
-                            UseShellExecute = true
-                        });
+                        MessageBox.Show(this, "Could not open:\n" + item.Path + "\n\n" + err, _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
                     }
-                    catch { }
                 };
 
                 _subItemsGridPanel.Children.Add(tile);
@@ -1391,11 +1430,21 @@ namespace EdgeDock
                     !string.IsNullOrEmpty(fullFolder) &&
                     fullItem.StartsWith(fullFolder, StringComparison.OrdinalIgnoreCase))
                 {
-                    MessageBoxResult res = MessageBox.Show(
-                        "Move '" + item.Name + "' from " + cat.Name + " folder to the Recycle Bin?",
-                        _appTitle,
-                        MessageBoxButton.YesNo,
-                        MessageBoxImage.Question);
+                    _isModalOpen = true;
+                    MessageBoxResult res;
+                    try
+                    {
+                        res = MessageBox.Show(
+                            this,
+                            "Move '" + item.Name + "' from " + cat.Name + " folder to the Recycle Bin?",
+                            _appTitle,
+                            MessageBoxButton.YesNo,
+                            MessageBoxImage.Question);
+                    }
+                    finally
+                    {
+                        _isModalOpen = false;
+                    }
                     if (res != MessageBoxResult.Yes) return;
 
                     try
@@ -1407,218 +1456,302 @@ namespace EdgeDock
                     }
                     catch (Exception ex)
                     {
-                        MessageBox.Show("Could not remove:\n" + ex.Message, _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
+                        MessageBox.Show(this, "Could not remove:\n" + ex.Message, _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
                         return;
                     }
                 }
             }
 
             SaveConfig();
-            RebuildCategoriesList();
-            RebuildRightColumn();
+            if (_pendingRefresh) RefreshFromDisk();
+            else
+            {
+                RebuildCategoriesList();
+                RebuildRightColumn();
+            }
         }
 
         private void OpenCategoryModal(DockCategory existing)
         {
-            Window modal = new Window
+            string existingId = existing != null ? existing.Id : null;
+            _isModalOpen = true;
+            try
             {
-                Title = existing == null ? "New Category" : "Edit Category",
-                Width = 400,
-                Height = 275,
-                WindowStyle = WindowStyle.None,
-                ResizeMode = ResizeMode.NoResize,
-                WindowStartupLocation = WindowStartupLocation.CenterOwner,
-                Owner = this,
-                Background = BrushOf(ColBaseBg),
-                FontFamily = UiFont
-            };
-            modal.SourceInitialized += delegate
-            {
-                try
+                Window modal = new Window
                 {
-                    IntPtr h = new System.Windows.Interop.WindowInteropHelper(modal).Handle;
-                    int p = 2;
-                    DwmSetWindowAttribute(h, 33, ref p, sizeof(int));
-                }
-                catch { }
-            };
-
-            string customIcon = existing != null ? existing.CustomIconPath : null;
-            Border root = new Border
-            {
-                BorderBrush = BrushOf(ColCardBorder),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(20)
-            };
-            StackPanel sp = new StackPanel();
-            sp.Children.Add(new TextBlock
-            {
-                Text = existing == null ? "New Category" : "Edit Category",
-                Foreground = BrushOf(ColTextPrimary),
-                FontSize = 16,
-                FontWeight = FontWeights.SemiBold,
-                Margin = new Thickness(0, 0, 0, 14)
-            });
-
-            StackPanel iconRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 6) };
-            Border preview = new Border
-            {
-                Width = 44,
-                Height = 44,
-                CornerRadius = new CornerRadius(10),
-                Background = BrushOf(ColInputBg),
-                BorderBrush = BrushOf(ColInputBorder),
-                BorderThickness = new Thickness(1),
-                Margin = new Thickness(0, 0, 10, 0)
-            };
-            Action refreshPreview = delegate
-            {
-                DockCategory temp = new DockCategory
-                {
-                    Id = existing != null ? existing.Id : "",
-                    Name = existing != null ? existing.Name : "",
-                    CustomIconPath = customIcon,
-                    FolderPath = existing != null ? existing.FolderPath : null
+                    Title = existing == null ? "New Category" : "Edit Category",
+                    Width = 400,
+                    Height = 275,
+                    WindowStyle = WindowStyle.None,
+                    ResizeMode = ResizeMode.NoResize,
+                    WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                    Owner = this,
+                    Background = BrushOf(ColBaseBg),
+                    FontFamily = UiFont
                 };
-                preview.Child = BuildCategoryIconVisual(temp, 28);
-            };
-            refreshPreview();
-            iconRow.Children.Add(preview);
-
-            Button chooseIcon = CreateButton("Choose Icon...", false, 30, new Thickness(12, 0, 12, 0));
-            chooseIcon.Margin = new Thickness(0, 0, 6, 0);
-            TextBox nameBox = CreateTextBox(existing != null ? existing.Name : "");
-            chooseIcon.Click += delegate
-            {
-                Microsoft.Win32.OpenFileDialog dlg = new Microsoft.Win32.OpenFileDialog
+                modal.SourceInitialized += delegate
                 {
-                    Title = "Choose Category Icon",
-                    Filter = "Images & Icons (*.png;*.jpg;*.jpeg;*.bmp;*.ico)|*.png;*.jpg;*.jpeg;*.bmp;*.ico"
+                    try
+                    {
+                        IntPtr h = new System.Windows.Interop.WindowInteropHelper(modal).Handle;
+                        int p = 2;
+                        DwmSetWindowAttribute(h, 33, ref p, sizeof(int));
+                    }
+                    catch { }
                 };
-                if (dlg.ShowDialog() == true)
+
+                string customIcon = existing != null ? existing.CustomIconPath : null;
+                Border root = new Border
                 {
-                    string rel = CopyIconToIconsFolder(dlg.FileName, !string.IsNullOrWhiteSpace(nameBox.Text) ? nameBox.Text : "cat");
-                    if (!string.IsNullOrEmpty(rel))
-                    {
-                        customIcon = rel;
-                        refreshPreview();
-                    }
-                }
-            };
-            iconRow.Children.Add(chooseIcon);
-
-            Button clearIcon = CreateButton("Clear", false, 30, new Thickness(10, 0, 10, 0));
-            clearIcon.Click += delegate { customIcon = null; refreshPreview(); };
-            iconRow.Children.Add(clearIcon);
-            sp.Children.Add(iconRow);
-
-            sp.Children.Add(new TextBlock
-            {
-                Text = "Add an image (.png, .jpg, .jpeg, .bmp) or .ico icon file.",
-                Foreground = BrushOf(ColTextMuted),
-                FontSize = 11,
-                Margin = new Thickness(0, 0, 0, 12)
-            });
-
-            sp.Children.Add(CreateFieldLabel("Category Name"));
-            nameBox.Margin = new Thickness(0, 0, 0, 18);
-            sp.Children.Add(nameBox);
-
-            StackPanel btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-            Button cancelBtn = CreateButton("Cancel", false, 32, new Thickness(14, 0, 14, 0));
-            cancelBtn.Margin = new Thickness(0, 0, 8, 0);
-            cancelBtn.Click += delegate { modal.Close(); };
-            Button saveBtn = CreateButton("Save", true, 32, new Thickness(18, 0, 18, 0));
-            saveBtn.Click += delegate
-            {
-                string nm = (nameBox.Text ?? "").Trim();
-                if (string.IsNullOrEmpty(nm)) return;
-                string fld = Path.Combine(ConfigStore.GetDockRootFolder(), ConfigStore.SanitizeFolderName(nm));
-                try { Directory.CreateDirectory(fld); } catch { }
-
-                if (existing != null)
+                    BorderBrush = BrushOf(ColCardBorder),
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(20)
+                };
+                StackPanel sp = new StackPanel();
+                sp.Children.Add(new TextBlock
                 {
-                    if (!string.IsNullOrWhiteSpace(existing.FolderPath) &&
-                        Directory.Exists(existing.FolderPath) &&
-                        !string.Equals(existing.FolderPath, fld, StringComparison.OrdinalIgnoreCase) &&
-                        !Directory.Exists(fld))
-                    {
-                        try { Directory.Move(existing.FolderPath, fld); } catch { fld = existing.FolderPath; }
-                    }
-                    existing.Name = nm;
-                    existing.CustomIconPath = customIcon;
-                    existing.FolderPath = fld;
-                }
-                else
+                    Text = existing == null ? "New Category" : "Edit Category",
+                    Foreground = BrushOf(ColTextPrimary),
+                    FontSize = 16,
+                    FontWeight = FontWeights.SemiBold,
+                    Margin = new Thickness(0, 0, 0, 14)
+                });
+
+                StackPanel iconRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 6) };
+                Border preview = new Border
                 {
-                    DockCategory created = new DockCategory
+                    Width = 44,
+                    Height = 44,
+                    CornerRadius = new CornerRadius(10),
+                    Background = BrushOf(ColInputBg),
+                    BorderBrush = BrushOf(ColInputBorder),
+                    BorderThickness = new Thickness(1),
+                    Margin = new Thickness(0, 0, 10, 0)
+                };
+                Action refreshPreview = delegate
+                {
+                    DockCategory temp = new DockCategory
                     {
-                        Id = GenerateUniqueCategoryId(nm),
-                        Name = nm,
-                        Glyph = "\uE8B7",
-                        AccentHex = "#4E8DF5",
+                        Id = existing != null ? existing.Id : "",
+                        Name = existing != null ? existing.Name : "",
                         CustomIconPath = customIcon,
-                        FolderPath = fld
+                        FolderPath = existing != null ? existing.FolderPath : null
                     };
-                    if (_config.Categories == null) _config.Categories = new List<DockCategory>();
-                    _config.Categories.Add(created);
-                    _selectedCategoryId = created.Id;
-                }
+                    preview.Child = BuildCategoryIconVisual(temp, 28);
+                };
+                refreshPreview();
+                iconRow.Children.Add(preview);
 
-                string resolvedIcon = ResolvePath(customIcon);
-                if (!string.IsNullOrWhiteSpace(resolvedIcon) && File.Exists(resolvedIcon))
+                Button chooseIcon = CreateButton("Choose Icon...", false, 30, new Thickness(12, 0, 12, 0));
+                chooseIcon.Margin = new Thickness(0, 0, 6, 0);
+                TextBox nameBox = CreateTextBox(existing != null ? existing.Name : "");
+                nameBox.MaxLength = 120;
+                chooseIcon.Click += delegate
                 {
-                    IconExtractor.ApplyFolderCustomIcon(fld, resolvedIcon);
-                }
+                    Microsoft.Win32.OpenFileDialog dlg = new Microsoft.Win32.OpenFileDialog
+                    {
+                        Title = "Choose Category Icon",
+                        Filter = "Images & Icons (*.png;*.jpg;*.jpeg;*.bmp;*.ico)|*.png;*.jpg;*.jpeg;*.bmp;*.ico"
+                    };
+                    if (dlg.ShowDialog(modal) == true)
+                    {
+                        string rel = CopyIconToIconsFolder(dlg.FileName, !string.IsNullOrWhiteSpace(nameBox.Text) ? nameBox.Text : "cat");
+                        if (!string.IsNullOrEmpty(rel))
+                        {
+                            customIcon = rel;
+                            refreshPreview();
+                        }
+                    }
+                };
+                iconRow.Children.Add(chooseIcon);
 
-                SaveConfig();
-                RebuildCategoriesList();
-                RebuildRightColumn();
-                modal.Close();
-            };
-            btns.Children.Add(cancelBtn);
-            btns.Children.Add(saveBtn);
-            sp.Children.Add(btns);
+                Button clearIcon = CreateButton("Clear", false, 30, new Thickness(10, 0, 10, 0));
+                clearIcon.Click += delegate { customIcon = null; refreshPreview(); };
+                iconRow.Children.Add(clearIcon);
+                sp.Children.Add(iconRow);
 
-            root.Child = sp;
-            modal.Content = root;
-            modal.ShowDialog();
+                sp.Children.Add(new TextBlock
+                {
+                    Text = "Add an image (.png, .jpg, .jpeg, .bmp) or .ico icon file.",
+                    Foreground = BrushOf(ColTextMuted),
+                    FontSize = 11,
+                    Margin = new Thickness(0, 0, 0, 12)
+                });
+
+                sp.Children.Add(CreateFieldLabel("Category Name"));
+                nameBox.Margin = new Thickness(0, 0, 0, 18);
+                sp.Children.Add(nameBox);
+
+                StackPanel btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+                Button cancelBtn = CreateButton("Cancel", false, 32, new Thickness(14, 0, 14, 0));
+                cancelBtn.Margin = new Thickness(0, 0, 8, 0);
+                cancelBtn.Click += delegate { modal.Close(); };
+                Button saveBtn = CreateButton("Save", true, 32, new Thickness(18, 0, 18, 0));
+                saveBtn.Click += delegate
+                {
+                    string nm = (nameBox.Text ?? "").Trim();
+                    if (string.IsNullOrEmpty(nm))
+                    {
+                        MessageBox.Show(modal, "Please enter a category name.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Information);
+                        return;
+                    }
+
+                    DockCategory current = string.IsNullOrEmpty(existingId) ? null : FindCategoryById(existingId);
+                    if (!string.IsNullOrEmpty(existingId) && current == null)
+                    {
+                        MessageBox.Show(modal, "This category no longer exists.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
+                        modal.Close();
+                        return;
+                    }
+
+                    if (_config != null && _config.Categories != null)
+                    {
+                        foreach (DockCategory other in _config.Categories)
+                        {
+                            if (other == null || other == current) continue;
+                            if (string.Equals(other.Name, nm, StringComparison.OrdinalIgnoreCase))
+                            {
+                                MessageBox.Show(modal, "A category named '" + nm + "' already exists.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Information);
+                                return;
+                            }
+                        }
+                    }
+
+                    if (current != null && !string.IsNullOrWhiteSpace(current.DirectActionPath))
+                    {
+                        current.Name = nm;
+                        current.CustomIconPath = customIcon;
+                        SaveConfig();
+                        RebuildCategoriesList();
+                        RebuildRightColumn();
+                        modal.Close();
+                        return;
+                    }
+
+                    string fld = Path.Combine(ConfigStore.GetDockRootFolder(), ConfigStore.SanitizeFolderName(nm));
+                    if (current != null)
+                    {
+                        if (!string.IsNullOrWhiteSpace(current.FolderPath) &&
+                            Directory.Exists(current.FolderPath) &&
+                            !string.Equals(current.FolderPath, fld, StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (Directory.Exists(fld))
+                            {
+                                MessageBox.Show(modal, "A folder for '" + nm + "' already exists in Dockly_Desktop.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Information);
+                                return;
+                            }
+                            try { Directory.Move(current.FolderPath, fld); }
+                            catch { fld = current.FolderPath; }
+                        }
+                        if (!Directory.Exists(fld))
+                        {
+                            try { Directory.CreateDirectory(fld); } catch { }
+                        }
+                        current.Name = nm;
+                        current.CustomIconPath = customIcon;
+                        current.FolderPath = fld;
+                    }
+                    else
+                    {
+                        if (Directory.Exists(fld))
+                        {
+                            MessageBox.Show(modal, "A folder for '" + nm + "' already exists in Dockly_Desktop.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Information);
+                            return;
+                        }
+                        try { Directory.CreateDirectory(fld); } catch { }
+                        DockCategory created = new DockCategory
+                        {
+                            Id = GenerateUniqueCategoryId(nm),
+                            Name = nm,
+                            Glyph = "\uE8B7",
+                            AccentHex = "#4E8DF5",
+                            CustomIconPath = customIcon,
+                            FolderPath = fld
+                        };
+                        if (_config.Categories == null) _config.Categories = new List<DockCategory>();
+                        _config.Categories.Add(created);
+                        _selectedCategoryId = created.Id;
+                    }
+
+                    string resolvedIcon = ResolvePath(customIcon);
+                    if (!string.IsNullOrWhiteSpace(resolvedIcon) && File.Exists(resolvedIcon))
+                    {
+                        IconExtractor.ApplyFolderCustomIcon(fld, resolvedIcon);
+                    }
+
+                    SaveConfig();
+                    RebuildCategoriesList();
+                    RebuildRightColumn();
+                    modal.Close();
+                };
+                btns.Children.Add(cancelBtn);
+                btns.Children.Add(saveBtn);
+                sp.Children.Add(btns);
+
+                root.Child = sp;
+                modal.Content = root;
+                modal.ShowDialog();
+            }
+            finally
+            {
+                _isModalOpen = false;
+                if (_pendingRefresh) RefreshFromDisk();
+            }
         }
 
         private void OpenAddItemModal(DockCategory targetCat)
         {
             if (targetCat == null) return;
-            AddItemDialog dlg = new AddItemDialog(targetCat.Name);
-            dlg.Owner = this;
-            if (dlg.ShowDialog() == true && dlg.ResultItem != null && !string.IsNullOrWhiteSpace(dlg.ResultItem.Path))
+            string targetId = targetCat.Id;
+            _isModalOpen = true;
+            try
             {
-                string path = dlg.ResultItem.Path.Trim();
-                string name = string.IsNullOrWhiteSpace(dlg.ResultItem.Name)
-                    ? ConfigStore.CleanDisplayName(path)
-                    : dlg.ResultItem.Name.Trim();
+                AddItemDialog dlg = new AddItemDialog(targetCat.Name);
+                dlg.Owner = this;
+                dlg.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+                if (dlg.ShowDialog() == true && dlg.ResultItem != null && !string.IsNullOrWhiteSpace(dlg.ResultItem.Path))
+                {
+                    DockCategory currentCat = FindCategoryById(targetId);
+                    if (currentCat == null) return;
 
-                if (!IconExtractor.IsWebUrl(path) && (File.Exists(path) || Directory.Exists(path)))
-                {
-                    string dummy1, dummy2;
-                    ContextMenuRegistrar.HandleShortcutToCategoryCommand(targetCat.Id, path, "", out dummy1, out dummy2);
-                }
-                else
-                {
-                    if (targetCat.Items == null) targetCat.Items = new List<DockItem>();
-                    targetCat.Items.Add(new DockItem
+                    string path = dlg.ResultItem.Path.Trim();
+                    string name = string.IsNullOrWhiteSpace(dlg.ResultItem.Name)
+                        ? ConfigStore.CleanDisplayName(path)
+                        : dlg.ResultItem.Name.Trim();
+
+                    if (!IconExtractor.IsWebUrl(path) && (File.Exists(path) || Directory.Exists(path)))
                     {
-                        Name = name,
-                        Path = path,
-                        CustomIconPath = dlg.ResultItem.CustomIconPath
-                    });
-                    SaveConfig();
-                }
+                        string dummy1, dummy2;
+                        bool ok = ContextMenuRegistrar.HandleShortcutToCategoryCommand(currentCat.Id, path, "", out dummy1, out dummy2);
+                        if (!ok)
+                        {
+                            MessageBox.Show(this, "Could not create shortcut in category folder.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
+                        }
+                        else if (_onConfigSaved != null)
+                        {
+                            _onConfigSaved();
+                        }
+                    }
+                    else
+                    {
+                        if (currentCat.Items == null) currentCat.Items = new List<DockItem>();
+                        currentCat.Items.Add(new DockItem
+                        {
+                            Name = name,
+                            Path = path,
+                            CustomIconPath = dlg.ResultItem.CustomIconPath
+                        });
+                        SaveConfig();
+                    }
 
-                RefreshFromDisk();
-                _selectedCategoryId = targetCat.Id;
-                RebuildCategoriesList();
-                RebuildRightColumn();
+                    _selectedCategoryId = currentCat.Id;
+                }
             }
+            finally
+            {
+                _isModalOpen = false;
+            }
+            RefreshFromDisk();
         }
 
         private void PickCategoryIcon()
@@ -1743,26 +1876,78 @@ namespace EdgeDock
         private void DeleteCategory(DockCategory cat)
         {
             if (cat == null) return;
-            MessageBoxResult res = MessageBox.Show(
-                "Delete category '" + cat.Name + "'?",
-                _appTitle,
-                MessageBoxButton.YesNo,
-                MessageBoxImage.Question);
+            string catId = cat.Id;
+            _isModalOpen = true;
+            MessageBoxResult res;
+            try
+            {
+                res = MessageBox.Show(
+                    this,
+                    "Delete category '" + cat.Name + "'?",
+                    _appTitle,
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Question);
+            }
+            finally
+            {
+                _isModalOpen = false;
+            }
             if (res != MessageBoxResult.Yes) return;
 
-            _config.Categories.Remove(cat);
-            if (string.Equals(_editingCategoryId, cat.Id, StringComparison.OrdinalIgnoreCase))
+            DockCategory current = FindCategoryById(catId);
+            if (current == null)
+            {
+                if (_pendingRefresh) RefreshFromDisk();
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(current.FolderPath) && Directory.Exists(current.FolderPath))
+            {
+                try
+                {
+                    string dockRoot = Path.GetFullPath(ConfigStore.GetDockRootFolder()).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+                    string fullCatFolder = Path.GetFullPath(current.FolderPath).TrimEnd('\\', '/');
+                    if (fullCatFolder.StartsWith(dockRoot, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _isModalOpen = true;
+                        MessageBoxResult delFolderRes;
+                        try
+                        {
+                            delFolderRes = MessageBox.Show(
+                                this,
+                                "Also move the Dockly_Desktop folder '" + Path.GetFileName(fullCatFolder) + "' to the Recycle Bin?\n\n(If kept, Dockly will re-sync it on next refresh.)",
+                                _appTitle,
+                                MessageBoxButton.YesNo,
+                                MessageBoxImage.Question);
+                        }
+                        finally
+                        {
+                            _isModalOpen = false;
+                        }
+                        if (delFolderRes == MessageBoxResult.Yes)
+                        {
+                            MoveToRecycleBin(fullCatFolder);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(this, "Could not move category folder to Recycle Bin:\n" + ex.Message, _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+            }
+
+            _config.Categories.Remove(current);
+            if (string.Equals(_editingCategoryId, current.Id, StringComparison.OrdinalIgnoreCase))
             {
                 CancelCategoryEdit();
             }
-            if (string.Equals(_selectedCategoryId, cat.Id, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(_selectedCategoryId, current.Id, StringComparison.OrdinalIgnoreCase))
             {
                 _selectedCategoryId = _config.Categories.Count > 0 ? _config.Categories[0].Id : null;
             }
 
             SaveConfig();
-            RebuildCategoriesList();
-            RebuildRightColumn();
+            RefreshFromDisk();
         }
 
         private void BrowseSubItemFile()
@@ -2267,8 +2452,19 @@ namespace EdgeDock
         private void SaveConfig()
         {
             if (_config == null) return;
-            ConfigStore.Save(_config);
-            if (_onConfigSaved != null) _onConfigSaved();
+            try
+            {
+                ConfigStore.Save(_config);
+                if (_onConfigSaved != null) _onConfigSaved();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "Could not save configuration:\n" + ex.Message, _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            finally
+            {
+                SyncFooterCheckboxes();
+            }
         }
 
         // UI Element Helpers

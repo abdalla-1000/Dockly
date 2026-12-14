@@ -334,57 +334,70 @@ namespace EdgeDock
             _h = 0;
         }
 
+        private readonly object _surfaceLock = new object();
+        private bool _disposed;
+
         public bool CaptureRegion(int xPx, int yPx, int wPx, int hPx, out byte[] pixels, out int stride, out double avgLuminance)
         {
             pixels = null;
             stride = 0;
             avgLuminance = 0.5;
             if (wPx <= 4 || hPx <= 4) return false;
-            if (!EnsureSurface(wPx, hPx)) return false;
 
-            IntPtr screenDc = GetDC(IntPtr.Zero);
-            if (screenDc == IntPtr.Zero) return false;
-            try
+            lock (_surfaceLock)
             {
-                if (!BitBlt(_memDc, 0, 0, wPx, hPx, screenDc, xPx, yPx, SRCCOPY))
+                if (_disposed) return false;
+                if (!EnsureSurface(wPx, hPx)) return false;
+
+                IntPtr screenDc = GetDC(IntPtr.Zero);
+                if (screenDc == IntPtr.Zero) return false;
+                try
                 {
-                    return false;
+                    if (!BitBlt(_memDc, 0, 0, wPx, hPx, screenDc, xPx, yPx, SRCCOPY))
+                    {
+                        return false;
+                    }
                 }
-            }
-            finally
-            {
-                ReleaseDC(IntPtr.Zero, screenDc);
-            }
-
-            stride = wPx * 4;
-            int byteLen = stride * hPx;
-            byte[] dst = (_bufToggle == 0) ? _bufA : _bufB;
-            _bufToggle = 1 - _bufToggle;
-            Marshal.Copy(_bitsPtr, dst, 0, byteLen);
-
-            double lumSum = 0.0;
-            int samples = 0;
-            for (int y = 0; y < hPx; y += 12)
-            {
-                int row = y * stride;
-                for (int x = 0; x < wPx; x += 12)
+                finally
                 {
-                    int off = row + x * 4;
-                    lumSum += (dst[off + 2] * 0.299 + dst[off + 1] * 0.587 + dst[off] * 0.114) / 255.0;
-                    samples++;
+                    ReleaseDC(IntPtr.Zero, screenDc);
                 }
-            }
-            if (samples > 0) avgLuminance = lumSum / samples;
 
-            pixels = dst;
-            return true;
+                stride = wPx * 4;
+                int byteLen = stride * hPx;
+                byte[] dst = (_bufToggle == 0) ? _bufA : _bufB;
+                _bufToggle = 1 - _bufToggle;
+                Marshal.Copy(_bitsPtr, dst, 0, byteLen);
+
+                double lumSum = 0.0;
+                int samples = 0;
+                for (int y = 0; y < hPx; y += 12)
+                {
+                    int row = y * stride;
+                    for (int x = 0; x < wPx; x += 12)
+                    {
+                        int off = row + x * 4;
+                        lumSum += (dst[off + 2] * 0.299 + dst[off + 1] * 0.587 + dst[off] * 0.114) / 255.0;
+                        samples++;
+                    }
+                }
+                if (samples > 0) avgLuminance = lumSum / samples;
+
+                pixels = dst;
+                return true;
+            }
         }
 
         public void Dispose()
         {
-            ReleaseSurface();
-            _bufA = null;
-            _bufB = null;
+            lock (_surfaceLock)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                ReleaseSurface();
+                _bufA = null;
+                _bufB = null;
+            }
         }
     }
 
@@ -420,7 +433,10 @@ namespace EdgeDock
 
         public WaterDropletEffect(string psFileName)
         {
-            PixelShader = LoadShader(psFileName);
+            PixelShader = (string.IsNullOrWhiteSpace(psFileName) ||
+                string.Equals(psFileName, "WaterDroplet.ps", StringComparison.OrdinalIgnoreCase))
+                ? CachedShader
+                : LoadShader(psFileName);
             WaterMap = CachedWaterMap;
             UpdateShaderValue(InputProperty);
             UpdateShaderValue(WaterMapProperty);
@@ -478,7 +494,17 @@ namespace EdgeDock
             };
             if (File.Exists(psPath))
             {
-                ps.UriSource = new Uri(psPath, UriKind.Absolute);
+                try
+                {
+                    byte[] bytes = File.ReadAllBytes(psPath);
+                    using (MemoryStream ms = new MemoryStream(bytes))
+                    {
+                        ps.SetStreamSource(ms);
+                    }
+                }
+                catch
+                {
+                }
             }
             return ps;
         }
@@ -1018,6 +1044,7 @@ namespace EdgeDock
             BitmapSource src = backdrop.BackdropBitmap;
             int bw = src.PixelWidth;
             int bh = src.PixelHeight;
+            if (bw < 4 || bh < 4) return;
             int rx = Math.Max(0, Math.Min(bw - 4, (int)Math.Round(capsuleRectInStrip.X / stripDipW * bw)));
             int ry = Math.Max(0, Math.Min(bh - 4, (int)Math.Round(capsuleRectInStrip.Y / stripDipH * bh)));
             int rw = Math.Max(4, Math.Min(bw - rx, (int)Math.Round(capsuleRectInStrip.Width / stripDipW * bw)));

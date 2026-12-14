@@ -1,4 +1,7 @@
 $ErrorActionPreference = "Stop"
+if (Get-Process -Name "Dockly" -ErrorAction SilentlyContinue) {
+    throw "Dockly.exe is currently running. Please close Dockly before building."
+}
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $fw = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
 $csc = Join-Path $fw "csc.exe"
@@ -97,15 +100,18 @@ $refs = @(
 )
 
 $icoPath = Join-Path $dir "app.ico"
+$manifestPath = Join-Path $dir "app.manifest"
 $argList = @(
     "/nologo",
     "/target:winexe",
     "/platform:x64",
     "/utf8output",
     "/optimize+",
+    "/highentropyva+",
     "/out:$outExe"
 )
 if (Test-Path $icoPath) { $argList += "/win32icon:$icoPath" }
+if (Test-Path $manifestPath) { $argList += "/win32manifest:$manifestPath" }
 foreach ($r in $refs) {
     $argList += "/reference:$r"
 }
@@ -131,6 +137,10 @@ if (Test-Path $staleItemsDir) { Remove-Item -Recurse -Force $staleItemsDir }
 
 Copy-Item -Force $outExe (Join-Path $shareDir "Dockly.exe")
 Copy-Item -Force $psPath (Join-Path $shareDir "WaterDroplet.ps")
+$srcLicense = Join-Path $dir "LICENSE"
+if (Test-Path $srcLicense) {
+    Copy-Item -Force $srcLicense (Join-Path $shareDir "LICENSE")
+}
 $srcIcons = Join-Path $dir "icons"
 $dstIcons = Join-Path $shareDir "icons"
 if (Test-Path $dstIcons) { Remove-Item -Recurse -Force $dstIcons }
@@ -159,7 +169,8 @@ Quick Start:
 2. Double-click Dockly.exe to launch.
    - Windows SmartScreen note: Because this public beta binary is not code-signed,
      Windows Defender SmartScreen may show a warning on first launch. Click
-     "More info" -> "Run anyway" (or build from source using .\build.ps1).
+     "More info" -> "Run anyway" (or build from source using:
+     powershell -ExecutionPolicy Bypass -File .\build.ps1).
 3. Move your cursor to the middle-right edge of your screen to reveal the dock.
 4. Double-click or right-click the Dockly icon in the Windows System Tray to open
    the Control Center, toggle "Fast Startup with Windows", toggle Explorer

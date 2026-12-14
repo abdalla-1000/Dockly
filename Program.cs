@@ -40,8 +40,38 @@ namespace EdgeDock
         private static extern bool IsWindowVisible(IntPtr hWnd);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint RegisterWindowMessage(string lpString);
+
+        [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool SystemParametersInfo(int uAction, int uParam, string lpvParam, int fuWinIni);
+        private static extern bool DestroyIcon(IntPtr hIcon);
+
+        private sealed class TaskbarCreatedWatcher : System.Windows.Forms.NativeWindow, IDisposable
+        {
+            private readonly uint _msgId;
+            private readonly Action _onTaskbarCreated;
+
+            public TaskbarCreatedWatcher(Action onTaskbarCreated)
+            {
+                _msgId = RegisterWindowMessage("TaskbarCreated");
+                _onTaskbarCreated = onTaskbarCreated;
+                CreateHandle(new System.Windows.Forms.CreateParams());
+            }
+
+            protected override void WndProc(ref System.Windows.Forms.Message m)
+            {
+                if (_msgId != 0 && m.Msg == (int)_msgId && _onTaskbarCreated != null)
+                {
+                    try { _onTaskbarCreated(); } catch { }
+                }
+                base.WndProc(ref m);
+            }
+
+            public void Dispose()
+            {
+                try { DestroyHandle(); } catch { }
+            }
+        }
 
         [STAThread]
         public static void Main(string[] args)
@@ -114,7 +144,6 @@ namespace EdgeDock
                 System.Windows.Forms.Application.SetCompatibleTextRenderingDefault(false);
 
                 EnsureStartupAndContextMenu(exePath);
-                EnsureWallpaperAppliedOnFirstRun();
 
                 Application app = new Application
                 {
@@ -125,7 +154,31 @@ namespace EdgeDock
                 ControlCenterWindow controlCenter = null;
 
                 using (System.Windows.Forms.NotifyIcon tray = new System.Windows.Forms.NotifyIcon())
+                using (TaskbarCreatedWatcher taskbarWatcher = new TaskbarCreatedWatcher(delegate
                 {
+                    tray.Visible = false;
+                    tray.Visible = true;
+                }))
+                {
+                    app.DispatcherUnhandledException += delegate(object sender, System.Windows.Threading.DispatcherUnhandledExceptionEventArgs exArgs)
+                    {
+                        try { tray.Visible = false; } catch { }
+                        try
+                        {
+                            MessageBox.Show("Dockly encountered an unexpected error:\n\n" +
+                                (exArgs.Exception != null ? exArgs.Exception.Message : "Unknown error"),
+                                "Dockly", MessageBoxButton.OK, MessageBoxImage.Error);
+                        }
+                        catch { }
+                        exArgs.Handled = true;
+                        try { app.Shutdown(1); } catch { }
+                    };
+
+                    AppDomain.CurrentDomain.UnhandledException += delegate
+                    {
+                        try { tray.Visible = false; } catch { }
+                    };
+
                     tray.Icon = CreateTrayIcon();
                     tray.Text = "Dockly — Pure Liquid Workspace";
                     tray.Visible = true;
@@ -380,6 +433,7 @@ namespace EdgeDock
                     try { reloadEvent.Set(); }
                     catch { }
                     reloadEvent.Dispose();
+                    openUiEvent.Dispose();
                 }
             }
         }
@@ -478,59 +532,16 @@ namespace EdgeDock
         }
 #endif
 
-        private static void EnsureWallpaperAppliedOnFirstRun()
-        {
-            string marker = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ".wallpaper_applied");
-            if (File.Exists(marker)) return;
-            try
-            {
-                if (ApplyWallpaperNow())
-                {
-                    File.WriteAllText(marker, "1");
-                }
-            }
-            catch { }
-        }
-
-        private static bool ApplyWallpaperNow()
-        {
-            try
-            {
-                string lotusWp = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "wallpaper_lotus.png");
-                string wp = File.Exists(lotusWp)
-                    ? lotusWp
-                    : Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "wallpaper_1080p.png");
-                if (!File.Exists(wp)) return false;
-                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Desktop", true))
-                {
-                    if (key != null)
-                    {
-                        key.SetValue("Wallpaper", wp);
-                        key.SetValue("WallpaperStyle", "10");
-                        key.SetValue("TileWallpaper", "0");
-                    }
-                }
-                return SystemParametersInfo(0x0014, 0, wp, 0x03);
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
         private static void EnsureStartupAndContextMenu(string exePath)
         {
-            bool suiteActiveOnThisPc = StartupManager.IsFastTaskActive("CosmicEdgeSuite");
+            string stateDir = ConfigStore.GetStateDirectory();
             try
             {
                 StartupManager.MigrateLegacyRunKey(AppName, exePath);
-                string startupMarker = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ".startup_initialized");
+                string startupMarker = Path.Combine(stateDir, ".startup_initialized");
                 if (!File.Exists(startupMarker))
                 {
-                    if (!suiteActiveOnThisPc)
-                    {
-                        StartupManager.SetEnabled(AppName, exePath, true);
-                    }
+                    StartupManager.SetEnabled(AppName, exePath, true);
                     File.WriteAllText(startupMarker, "1");
                 }
             }
@@ -538,16 +549,13 @@ namespace EdgeDock
 
             try
             {
-                string ctxMarker = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ".context_menu_initialized");
+                string ctxMarker = Path.Combine(stateDir, ".context_menu_initialized");
                 if (!File.Exists(ctxMarker))
                 {
-                    if (!suiteActiveOnThisPc)
-                    {
-                        ContextMenuRegistrar.Sync(ConfigStore.LoadOrCreate(), exePath);
-                    }
+                    ContextMenuRegistrar.Sync(ConfigStore.LoadOrCreate(), exePath);
                     File.WriteAllText(ctxMarker, "1");
                 }
-                else if (!suiteActiveOnThisPc && ContextMenuRegistrar.IsEnabled())
+                else if (ContextMenuRegistrar.IsEnabled())
                 {
                     ContextMenuRegistrar.Sync(ConfigStore.LoadOrCreate(), exePath);
                 }
@@ -559,7 +567,7 @@ namespace EdgeDock
         {
             try
             {
-                string configDir = Path.GetDirectoryName(ConfigStore.GetConfigPath());
+                string configDir = ConfigStore.GetStateDirectory();
                 if (string.IsNullOrEmpty(configDir)) return;
                 string markerPath = Path.Combine(configDir, ".last_added.txt");
                 if (!File.Exists(markerPath)) return;
@@ -621,7 +629,17 @@ namespace EdgeDock
                 }
 
                 IntPtr hIcon = bmp.GetHicon();
-                return Icon.FromHandle(hIcon);
+                try
+                {
+                    using (Icon temp = Icon.FromHandle(hIcon))
+                    {
+                        return (Icon)temp.Clone();
+                    }
+                }
+                finally
+                {
+                    DestroyIcon(hIcon);
+                }
             }
         }
 

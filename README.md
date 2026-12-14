@@ -81,7 +81,7 @@ Requires Windows 10/11 (`.NET Framework 4.8` `csc.exe` is built into Windows —
 ```powershell
 git clone https://github.com/abdalla-1000/Dockly.git
 cd Dockly
-.\build.ps1
+powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
 `build.ps1` compiles `WaterDroplet.hlsl` (`ps_2_0`) using Windows' built-in `d3dcompiler_47.dll`, builds `Dockly.exe`, syncs `icons\` and `themes\`, generates `README.txt` and `uninstall.ps1`, and packages `Dockly-Shareable.zip`.
