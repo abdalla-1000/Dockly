@@ -4,7 +4,7 @@
 
 ### Your Windows Desktop, Alive at the Edge.
 
-**A razor-fast, native Windows 11 Liquid Glass Edge Dock & Folder-Synced Launcher** — built from scratch in pure C# / WPF with custom HLSL pixel shaders, spring physics, and 5 sculpted visual themes.
+**A razor-fast, native Windows 10 / 11 Liquid Glass Edge Dock & Folder-Synced Launcher** — built from scratch in pure C# / WPF with custom HLSL pixel shaders, spring physics, and 5 sculpted visual themes.
 
 [![Public Beta](https://img.shields.io/badge/Release-v1.0.0--beta%20(Public%20Beta)-F59E0B?style=for-the-badge)](https://github.com/abdalla-1000/Dockly/releases)
 [![Windows 11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=for-the-badge&logo=windows11&logoColor=white)](https://www.microsoft.com/windows/windows-11)
@@ -28,7 +28,7 @@ Most Windows docks feel heavy, bloated, or stuck in 2012. **Dockly** stays compl
 
 - **Liquid Glass Edge Reveal** — Custom `WaterDroplet.ps` HLSL pixel shader with real-time refraction, organic cursor-following bulge, and spring-physics stretch reveal (100% visible in OBS & screen recordings).
 - **5 Instant Visual Themes** — Switch live between **Glass**, **Frost**, **Stone**, **Crystal**, and **Brass** — complete with contour-following specular glint sweeps on Frost, Crystal, and Brass.
-- **Folder-Synced Architecture** — Drop folders or shortcuts into `%USERPROFILE%\Dockly_Desktop` and Dockly maps every category and item automatically, reloading live on any file change.
+- **Folder-Synced Architecture** — Drop folders or shortcuts into `%USERPROFILE%\Dockly_Desktop` and Dockly maps every category and item automatically, reloading live on any file change. If Dockly is run from a read-only folder (such as `Program Files`), settings fall back automatically to `%LOCALAPPDATA%\Dockly`.
 - **Custom Category Icons** — Assign any `.png`, `.jpg`, `.jpeg`, `.bmp`, or `.ico` icon; Dockly updates both the dock and Windows Explorer (`desktop.ini`).
 - **Long-Press Drag Reordering** — Press and hold (`260ms`) any category or item directly on the dock to rearrange on the fly.
 - **Explorer Right-Click Integration** — *Send to Dockly* (moves item into a category) and *Make a shortcut in Dockly* (creates a clean `.lnk` without duplicating large files).
@@ -71,6 +71,8 @@ To cleanly stop Dockly and remove its Windows Scheduled Task, Run registry entry
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 ```
+
+Your synced shortcuts and folders in `%USERPROFILE%\Dockly_Desktop` are preserved on uninstall so no personal files are deleted. If you installed Dockly into a read-only location, its fallback state folder is in `%LOCALAPPDATA%\Dockly`.
 
 ---
 

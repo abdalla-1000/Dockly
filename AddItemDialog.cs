@@ -116,13 +116,14 @@ namespace EdgeDock
 
             SourceInitialized += delegate
             {
-                if (Owner != null) Topmost = false;
+                if (Owner != null) Topmost = Owner.Topmost;
             };
 
             KeyDown += delegate(object s, KeyEventArgs e)
             {
                 if (e.Key == Key.Escape)
                 {
+                    e.Handled = true;
                     DialogResult = false;
                     Close();
                 }
@@ -251,7 +252,18 @@ namespace EdgeDock
                 ofd.InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
                 ofd.DereferenceLinks = false; // Keep .lnk path + PWA args + .ico intact!
                 ofd.Filter = "All Files (*.*)|*.*|Shortcuts (*.lnk)|*.lnk|Programs (*.exe;*.bat)|*.exe;*.bat";
-                if (ofd.ShowDialog(new WpfWin32Window(this)) == System.Windows.Forms.DialogResult.OK)
+                bool prevTop = Topmost;
+                Topmost = false;
+                System.Windows.Forms.DialogResult dr;
+                try
+                {
+                    dr = ofd.ShowDialog(new WpfWin32Window(this));
+                }
+                finally
+                {
+                    Topmost = prevTop;
+                }
+                if (dr == System.Windows.Forms.DialogResult.OK)
                 {
                     _pickedPath = ofd.FileName;
                     string name = string.IsNullOrWhiteSpace(_nameBox.Text)
@@ -270,7 +282,18 @@ namespace EdgeDock
             {
                 fbd.Description = "Select a folder to add";
                 fbd.SelectedPath = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-                if (fbd.ShowDialog(new WpfWin32Window(this)) == System.Windows.Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(fbd.SelectedPath))
+                bool prevTop = Topmost;
+                Topmost = false;
+                System.Windows.Forms.DialogResult dr;
+                try
+                {
+                    dr = fbd.ShowDialog(new WpfWin32Window(this));
+                }
+                finally
+                {
+                    Topmost = prevTop;
+                }
+                if (dr == System.Windows.Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(fbd.SelectedPath))
                 {
                     _pickedPath = fbd.SelectedPath;
                     string name = string.IsNullOrWhiteSpace(_nameBox.Text)
@@ -286,29 +309,35 @@ namespace EdgeDock
         private void AddUrl()
         {
             string url = (_urlBox.Text ?? "").Trim();
-            if (string.IsNullOrWhiteSpace(url) || url == "https://")
+            if (string.IsNullOrWhiteSpace(url) || string.Equals(url, "https://", StringComparison.OrdinalIgnoreCase) || string.Equals(url, "http://", StringComparison.OrdinalIgnoreCase))
             {
                 MessageBox.Show(this, "Please enter a valid website URL.", "Dockly", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
-            if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
-                !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            if (url.IndexOf("://", StringComparison.Ordinal) < 0 && url.IndexOf(':') < 0)
             {
                 url = "https://" + url;
             }
 
+            Uri parsed;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out parsed) ||
+                (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps) ||
+                string.IsNullOrWhiteSpace(parsed.Host))
+            {
+                MessageBox.Show(this, "Please enter a valid http:// or https:// website URL.", "Dockly", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            url = parsed.AbsoluteUri;
             string name = (_nameBox.Text ?? "").Trim();
             if (string.IsNullOrWhiteSpace(name))
             {
-                try
+                name = parsed.Host ?? "Link";
+                if (name.StartsWith("www.", StringComparison.OrdinalIgnoreCase))
                 {
-                    Uri uri = new Uri(url);
-                    name = uri.Host.Replace("www.", "");
+                    name = name.Substring(4);
                 }
-                catch
-                {
-                    name = "Link";
-                }
+                if (string.IsNullOrWhiteSpace(name)) name = "Link";
             }
 
             ResultItem = new DockItem { Name = name, Path = url };
@@ -363,13 +392,14 @@ namespace EdgeDock
 
             SourceInitialized += delegate
             {
-                if (Owner != null) Topmost = false;
+                if (Owner != null) Topmost = Owner.Topmost;
             };
 
             KeyDown += delegate(object s, KeyEventArgs e)
             {
                 if (e.Key == Key.Escape)
                 {
+                    e.Handled = true;
                     DialogResult = false;
                     Close();
                 }
@@ -564,13 +594,24 @@ namespace EdgeDock
             {
                 fbd.Description = "Select folder to mirror in this category";
                 fbd.SelectedPath = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-                if (fbd.ShowDialog(new WpfWin32Window(this)) == System.Windows.Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(fbd.SelectedPath))
+                bool prevTop = Topmost;
+                Topmost = false;
+                System.Windows.Forms.DialogResult dr;
+                try
+                {
+                    dr = fbd.ShowDialog(new WpfWin32Window(this));
+                }
+                finally
+                {
+                    Topmost = prevTop;
+                }
+                if (dr == System.Windows.Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(fbd.SelectedPath))
                 {
                     _linkedFolder = fbd.SelectedPath;
                     _folderLabel.Text = "Linked: " + _linkedFolder;
                     if (string.IsNullOrWhiteSpace(_nameBox.Text))
                     {
-                        _nameBox.Text = new DirectoryInfo(_linkedFolder).Name;
+                        _nameBox.Text = ConfigStore.CleanDisplayName(_linkedFolder);
                     }
                 }
             }
@@ -617,18 +658,20 @@ namespace EdgeDock
 
             SourceInitialized += delegate
             {
-                if (Owner != null) Topmost = false;
+                if (Owner != null) Topmost = Owner.Topmost;
             };
 
             KeyDown += delegate(object s, KeyEventArgs e)
             {
                 if (e.Key == Key.Escape)
                 {
+                    e.Handled = true;
                     DialogResult = false;
                     Close();
                 }
                 else if (e.Key == Key.Enter)
                 {
+                    e.Handled = true;
                     Confirm();
                 }
             };

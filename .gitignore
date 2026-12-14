@@ -1,5 +1,8 @@
 ﻿# User / machine state
 config.json
+*.bak
+config.json.tmp.*
+icons/items/
 .context_menu_initialized
 .startup_initialized
 .wallpaper_applied
@@ -11,6 +14,7 @@ config.json
 Dockly.exe
 Dockly-Shareable/
 Dockly-Shareable.zip
+*.pdb
 
 # Temporary & capture artifacts
 docs/clips/

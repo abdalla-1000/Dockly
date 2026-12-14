@@ -24,8 +24,9 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
     float2 shapeUv = float2(TintInfo.y + (uv.x - TintInfo.y) * swell, uv.y);
     float4 shape = tex2D(shapeMap, shapeUv);
     float cov = shape.a;
-    float2 capN = shape.rg * 2.0 - 1.0;
-    float rim = shape.b;
+    float invCov = rcp(max(cov, 0.001));
+    float2 capN = (shape.rg * invCov) * 2.0 - 1.0;
+    float rim = shape.b * invCov;
 
     // 2. Smooth interior water-lens refraction + subtle meniscus RGB dispersion
     float2 waveN = float2(flow.b * 2.0 - 1.0, (flow.r - flow.g) * 1.2);
@@ -43,20 +44,19 @@ float4 main(float2 uv : TEXCOORD0) : COLOR
     float3 waterTint = lerp(float3(0.06, 0.20, 0.36), float3(0.70, 0.88, 1.00), TintInfo.x);
     float3 col = lerp(bg, waterTint, 0.08 + rim * 0.18);
 
-    col *= 1.0 - rim * (0.28 + saturate(capN.x * 0.40 + capN.y * 0.30) * 0.18);
+    float rimDir = dot(capN, float2(0.50, 0.62));
+    float topRim = saturate(-rimDir) * rim;
+    float botRim = saturate(rimDir);
+
+    col *= 1.0 - rim * (0.28 + botRim * 0.18);
 
     // Glossy specular + crisp white top-left curved rim + soft aqua bottom-right caustic glint
     float spec = saturate(dot(totalN, float2(-0.44, -0.56)) + 0.44);
-    spec = spec * spec;
-    spec = spec * spec;
+    spec *= spec;
+    spec *= spec;
 
-    float topRim = saturate(-capN.x * 0.55 - capN.y * 0.70) * rim;
-    float botRim = saturate(capN.x * 0.45 + capN.y * 0.55) * rim;
-    col += float3(0.96, 0.99, 1.00) * (topRim * 0.72 + spec * 0.42)
-         + float3(0.76, 0.92, 1.00) * (botRim * 0.34);
+    col += float3(0.96, 0.99, 1.00) * (topRim * 0.72 + spec * 0.42 + hSwell * (0.17 + rim * 0.48))
+         + float3(0.2584, 0.3128, 0.34) * (botRim * rim);
 
-    // Subtle circular liquid bubble halo on hovered icon
-    col += float3(0.86, 0.96, 1.00) * (hSwell * 0.50 * (0.35 + rim));
-
-    return float4(col * cov, cov);
+    return float4(saturate(col) * cov, cov);
 }

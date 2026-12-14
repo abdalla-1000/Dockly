@@ -81,11 +81,12 @@ namespace EdgeDock
                 GetPhysicalScreenSize(out physW, out physH);
                 double scaleX = physW / logicalScreenW;
                 double scaleY = physH / logicalHOrDefault(logicalScreenH);
+                Rectangle vs = System.Windows.Forms.SystemInformation.VirtualScreen;
 
-                int xPx = Math.Max(0, Math.Min(physW - 8, (int)Math.Round(dipLeft * scaleX)));
-                int yPx = Math.Max(0, Math.Min(physH - 8, (int)Math.Round(dipTop * scaleY)));
-                int wPx = Math.Max(8, Math.Min(physW - xPx, (int)Math.Round(dipW * scaleX)));
-                int hPx = Math.Max(8, Math.Min(physH - yPx, (int)Math.Round(dipH * scaleY)));
+                int xPx = Math.Max(vs.Left, Math.Min(vs.Right - 8, (int)Math.Round(dipLeft * scaleX)));
+                int yPx = Math.Max(vs.Top, Math.Min(vs.Bottom - 8, (int)Math.Round(dipTop * scaleY)));
+                int wPx = Math.Max(8, Math.Min(vs.Right - xPx, (int)Math.Round(dipW * scaleX)));
+                int hPx = Math.Max(8, Math.Min(vs.Bottom - yPx, (int)Math.Round(dipH * scaleY)));
 
                 using (Bitmap raw = new Bitmap(wPx, hPx, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
                 {
@@ -140,29 +141,45 @@ namespace EdgeDock
         {
             int w = bmp.Width;
             int h = bmp.Height;
+            if (w <= 0 || h <= 0) return null;
             Rectangle r = new Rectangle(0, 0, w, h);
             BitmapData bd = bmp.LockBits(r, ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
             double avg = 0.7;
             try
             {
                 int stride = bd.Stride;
-                int bytes = Math.Abs(stride) * h;
-                byte[] pixels = new byte[bytes];
-                Marshal.Copy(bd.Scan0, pixels, 0, bytes);
-
-                double lumSum = 0.0;
-                int samples = 0;
-                for (int y = 0; y < h; y += 6)
+                int absStride = Math.Abs(stride);
+                if (absStride > 0)
                 {
-                    int row = y * stride;
-                    for (int x = 0; x < w; x += 6)
+                    int bytes = absStride * h;
+                    byte[] pixels = new byte[bytes];
+                    if (stride > 0)
                     {
-                        int off = row + x * 4;
-                        lumSum += (pixels[off + 2] * 0.299 + pixels[off + 1] * 0.587 + pixels[off] * 0.114) / 255.0;
-                        samples++;
+                        Marshal.Copy(bd.Scan0, pixels, 0, bytes);
                     }
+                    else
+                    {
+                        for (int y = 0; y < h; y++)
+                        {
+                            IntPtr rowPtr = IntPtr.Add(bd.Scan0, y * stride);
+                            Marshal.Copy(rowPtr, pixels, y * absStride, absStride);
+                        }
+                    }
+
+                    double lumSum = 0.0;
+                    int samples = 0;
+                    for (int y = 0; y < h; y += 6)
+                    {
+                        int row = y * absStride;
+                        for (int x = 0; x < w; x += 6)
+                        {
+                            int off = row + x * 4;
+                            lumSum += (pixels[off + 2] * 0.299 + pixels[off + 1] * 0.587 + pixels[off] * 0.114) / 255.0;
+                            samples++;
+                        }
+                    }
+                    if (samples > 0) avg = lumSum / samples;
                 }
-                if (samples > 0) avg = lumSum / samples;
             }
             finally
             {
@@ -270,6 +287,7 @@ namespace EdgeDock
 
         private bool EnsureSurface(int w, int h)
         {
+            if (w <= 0 || h <= 0) return false;
             if (_w == w && _h == h && _memDc != IntPtr.Zero && _hBmp != IntPtr.Zero && _bitsPtr != IntPtr.Zero)
             {
                 return true;
@@ -299,9 +317,21 @@ namespace EdgeDock
                 }
 
                 _oldBmp = SelectObject(_memDc, _hBmp);
+                if (_oldBmp == IntPtr.Zero || _oldBmp == new IntPtr(-1))
+                {
+                    _oldBmp = IntPtr.Zero;
+                    ReleaseSurface();
+                    return false;
+                }
                 _w = w;
                 _h = h;
-                int byteLen = w * h * 4;
+                long totalBytes = (long)w * h * 4;
+                if (totalBytes <= 0 || totalBytes > int.MaxValue)
+                {
+                    ReleaseSurface();
+                    return false;
+                }
+                int byteLen = (int)totalBytes;
                 _bufA = new byte[byteLen];
                 _bufB = new byte[byteLen];
                 return true;
@@ -383,20 +413,36 @@ namespace EdgeDock
                 }
                 if (samples > 0) avgLuminance = lumSum / samples;
 
-                pixels = dst;
+                byte[] snapshot = new byte[byteLen];
+                Buffer.BlockCopy(dst, 0, snapshot, 0, byteLen);
+                pixels = snapshot;
                 return true;
             }
         }
 
+        ~LiveScreenStripCapturer()
+        {
+            Dispose(false);
+        }
+
         public void Dispose()
+        {
+            Dispose(true);
+            GC.SuppressFinalize(this);
+        }
+
+        private void Dispose(bool disposing)
         {
             lock (_surfaceLock)
             {
                 if (_disposed) return;
                 _disposed = true;
                 ReleaseSurface();
-                _bufA = null;
-                _bufB = null;
+                if (disposing)
+                {
+                    _bufA = null;
+                    _bufB = null;
+                }
             }
         }
     }
@@ -431,12 +477,19 @@ namespace EdgeDock
         {
         }
 
+        public bool IsShaderLoaded { get; private set; }
+
         public WaterDropletEffect(string psFileName)
         {
-            PixelShader = (string.IsNullOrWhiteSpace(psFileName) ||
+            PixelShader loaded = (string.IsNullOrWhiteSpace(psFileName) ||
                 string.Equals(psFileName, "WaterDroplet.ps", StringComparison.OrdinalIgnoreCase))
                 ? CachedShader
                 : LoadShader(psFileName);
+            if (loaded != null)
+            {
+                PixelShader = loaded;
+                IsShaderLoaded = true;
+            }
             WaterMap = CachedWaterMap;
             UpdateShaderValue(InputProperty);
             UpdateShaderValue(WaterMapProperty);
@@ -486,33 +539,35 @@ namespace EdgeDock
         {
             string dir = Path.GetDirectoryName(typeof(WaterDropletEffect).Assembly.Location);
             if (string.IsNullOrEmpty(dir)) dir = AppDomain.CurrentDomain.BaseDirectory;
-            string psPath = Path.Combine(dir, psFileName ?? "WaterDroplet.ps");
+            string safeName = Path.GetFileName(psFileName ?? "WaterDroplet.ps");
+            if (string.IsNullOrWhiteSpace(safeName)) safeName = "WaterDroplet.ps";
+            string psPath = Path.Combine(dir, safeName);
+            if (!File.Exists(psPath)) return null;
 
-            PixelShader ps = new PixelShader
+            try
             {
-                ShaderRenderMode = ShaderRenderMode.Auto
-            };
-            if (File.Exists(psPath))
-            {
-                try
+                byte[] bytes = File.ReadAllBytes(psPath);
+                if (bytes == null || bytes.Length == 0) return null;
+                PixelShader ps = new PixelShader
                 {
-                    byte[] bytes = File.ReadAllBytes(psPath);
-                    using (MemoryStream ms = new MemoryStream(bytes))
-                    {
-                        ps.SetStreamSource(ms);
-                    }
-                }
-                catch
+                    ShaderRenderMode = ShaderRenderMode.Auto
+                };
+                using (MemoryStream ms = new MemoryStream(bytes))
                 {
+                    ps.SetStreamSource(ms);
                 }
+                if (ps.CanFreeze) ps.Freeze();
+                return ps;
             }
-            return ps;
+            catch
+            {
+                return null;
+            }
         }
 
         private static WpfBrush CreateSeamlessWaterMapBrush()
         {
             const int N = 256;
-            double[,] h = new double[N, N];
             double twoPi = Math.PI * 2.0;
 
             // Periodic multi-harmonic heightfield -> 100% seamless tiling on all edges
@@ -631,6 +686,10 @@ namespace EdgeDock
             {
                 TintInfo = new Point4D(1.0, 0.5, 0.6, 0.22)
             };
+            if (!_waterEffect.IsShaderLoaded)
+            {
+                _waterEffect = null;
+            }
 
             _shaderRect = new WpfRectangle
             {
@@ -746,9 +805,8 @@ namespace EdgeDock
                     return s;
                 }
             }
-            catch { }
+            catch { return null; }
 
-            _skinCache[themeId] = null;
             return null;
         }
 
@@ -791,9 +849,8 @@ namespace EdgeDock
                     }
                 }
             }
-            catch { }
+            catch { return null; }
 
-            _animSkinCache[themeId] = null;
             return null;
         }
 
@@ -1013,8 +1070,11 @@ namespace EdgeDock
         public void ApplyTheme(bool isLight)
         {
             _isLightTheme = isLight;
-            Point4D cur = _waterEffect.TintInfo;
-            _waterEffect.TintInfo = new Point4D(isLight ? 1.0 : 0.0, cur.Y, cur.Z, cur.W);
+            if (_waterEffect != null)
+            {
+                Point4D cur = _waterEffect.TintInfo;
+                _waterEffect.TintInfo = new Point4D(isLight ? 1.0 : 0.0, cur.Y, cur.Z, cur.W);
+            }
             if (_lastSource == null)
             {
                 _shaderRect.Fill = new SolidColorBrush(isLight
@@ -1032,8 +1092,11 @@ namespace EdgeDock
             }
 
             _isLightTheme = backdrop.IsLightTheme;
-            Point4D cur = _waterEffect.TintInfo;
-            _waterEffect.TintInfo = new Point4D(_isLightTheme ? 1.0 : 0.0, cur.Y, cur.Z, cur.W);
+            if (_waterEffect != null)
+            {
+                Point4D cur = _waterEffect.TintInfo;
+                _waterEffect.TintInfo = new Point4D(_isLightTheme ? 1.0 : 0.0, cur.Y, cur.Z, cur.W);
+            }
 
             if (capsuleRectInStrip == _lastCrop && ReferenceEquals(_lastSource, backdrop.BackdropBitmap))
                 return;
@@ -1076,14 +1139,17 @@ namespace EdgeDock
             Rect capsuleRectInStrip,
             bool isLightTheme)
         {
-            if (stripBgra == null || stripPxW <= 4 || stripPxH <= 4 || stripDipW <= 0 || stripDipH <= 0)
+            if (stripBgra == null || stripPxW <= 4 || stripPxH <= 4 || stripStride < stripPxW * 4 || stripDipW <= 0 || stripDipH <= 0)
             {
                 return;
             }
 
             _isLightTheme = isLightTheme;
-            Point4D cur = _waterEffect.TintInfo;
-            _waterEffect.TintInfo = new Point4D(isLightTheme ? 1.0 : 0.0, cur.Y, cur.Z, cur.W);
+            if (_waterEffect != null)
+            {
+                Point4D cur = _waterEffect.TintInfo;
+                _waterEffect.TintInfo = new Point4D(isLightTheme ? 1.0 : 0.0, cur.Y, cur.Z, cur.W);
+            }
 
             int rx = Math.Max(0, Math.Min(stripPxW - 4, (int)Math.Round(capsuleRectInStrip.X / stripDipW * stripPxW)));
             int ry = Math.Max(0, Math.Min(stripPxH - 4, (int)Math.Round(capsuleRectInStrip.Y / stripDipH * stripPxH)));
@@ -1105,9 +1171,10 @@ namespace EdgeDock
                 _lastSource = null;
             }
 
-            int startOffset = ry * stripStride + rx * 4;
-            int requiredEnd = startOffset + (rh - 1) * stripStride + rw * 4;
-            if (startOffset < 0 || requiredEnd > stripBgra.Length) return;
+            long startOffsetL = (long)ry * stripStride + (long)rx * 4;
+            long requiredEndL = startOffsetL + (long)(rh - 1) * stripStride + (long)rw * 4;
+            if (startOffsetL < 0 || requiredEndL > stripBgra.Length || startOffsetL > int.MaxValue || requiredEndL > int.MaxValue) return;
+            int startOffset = (int)startOffsetL;
 
             _liveWb.WritePixels(new Int32Rect(0, 0, rw, rh), stripBgra, stripStride, startOffset);
         }
@@ -1178,24 +1245,31 @@ namespace EdgeDock
             _shaderRect.Width = dipW;
             _shaderRect.Height = dipH;
 
-            int iw = Math.Max(16, (int)Math.Round(dipW));
-            int ih = Math.Max(16, (int)Math.Round(dipH));
-            if (iw != _bakedShapeW || ih != _bakedShapeH)
+            if (_waterEffect != null)
             {
-                _bakedShapeW = iw;
-                _bakedShapeH = ih;
-                _waterEffect.ShapeMap = CreateCapsuleShapeMapBrush(iw, ih, PillWidth, BulgePad);
+                int iw = Math.Max(16, (int)Math.Round(dipW));
+                int ih = Math.Max(16, (int)Math.Round(dipH));
+                if (iw != _bakedShapeW || ih != _bakedShapeH)
+                {
+                    _bakedShapeW = iw;
+                    _bakedShapeH = ih;
+                    _waterEffect.ShapeMap = CreateCapsuleShapeMapBrush(iw, ih, PillWidth, BulgePad);
+                }
+                double bulgeUvY = Math.Max(0.0, Math.Min(1.0, bulgeY / dipH));
+                double bulgeStrength = Math.Max(0.0, Math.Min(0.24, bulgeAmp / Math.Max(18.0, PillWidth) * 1.45));
+
+                double tileX = dipW / 180.0;
+                double tileY = dipH / 340.0;
+                double midUvX = (BulgePad + PillWidth * 0.5) / dipW;
+
+                double period = 1.0 / 0.13;
+                double wrappedTime = waveTime % period;
+                if (wrappedTime < 0) wrappedTime += period;
+
+                _waterEffect.FlowInfo = new Point4D(bulgeUvY, bulgeStrength, 0.0, tileY);
+                _waterEffect.TintInfo = new Point4D(_isLightTheme ? 1.0 : 0.0, midUvX, tileX, 0.013);
+                _waterEffect.Time = wrappedTime;
             }
-            double bulgeUvY = Math.Max(0.0, Math.Min(1.0, bulgeY / dipH));
-            double bulgeStrength = Math.Max(0.0, Math.Min(0.24, bulgeAmp / Math.Max(18.0, PillWidth) * 1.45));
-
-            double tileX = dipW / 180.0;
-            double tileY = dipH / 340.0;
-            double midUvX = (BulgePad + PillWidth * 0.5) / dipW;
-
-            _waterEffect.FlowInfo = new Point4D(bulgeUvY, bulgeStrength, 0.0, tileY);
-            _waterEffect.TintInfo = new Point4D(_isLightTheme ? 1.0 : 0.0, midUvX, tileX, 0.013);
-            _waterEffect.Time = waveTime;
 
             EnsureSkinLayout(dipW, dipH);
             UpdateAnimatedSkinFrame(waveTime);

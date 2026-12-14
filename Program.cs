@@ -19,6 +19,7 @@ namespace EdgeDock
         private const string OpenUiEventName = @"Local\Dockly_OpenUI";
         private const string ExplorerAdvancedPath = @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
         private const string AppName = "Dockly";
+        private static int _stopReloadListener;
 
         private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
@@ -122,8 +123,10 @@ namespace EdgeDock
                 a => string.Equals(a, "--autostart", StringComparison.OrdinalIgnoreCase));
 
             bool createdNew;
-            using (Mutex mutex = new Mutex(true, "Dockly_SingleInstance_Mutex_v1", out createdNew))
+            using (Mutex mutex = new Mutex(true, @"Local\Dockly_SingleInstance_Mutex_v1", out createdNew))
             {
+                try
+                {
                 if (!createdNew)
                 {
                     if (!isAutoStart)
@@ -153,6 +156,13 @@ namespace EdgeDock
                 MainWindow dockWindow = new MainWindow();
                 ControlCenterWindow controlCenter = null;
 
+                Icon trayIconObj = null;
+                System.Windows.Forms.ContextMenuStrip menu = null;
+                Font boldFont = null;
+                EventWaitHandle reloadEvent = null;
+                EventWaitHandle openUiEvent = null;
+                Thread reloadThread = null;
+
                 using (System.Windows.Forms.NotifyIcon tray = new System.Windows.Forms.NotifyIcon())
                 using (TaskbarCreatedWatcher taskbarWatcher = new TaskbarCreatedWatcher(delegate
                 {
@@ -160,6 +170,8 @@ namespace EdgeDock
                     tray.Visible = true;
                 }))
                 {
+                    try
+                    {
                     app.DispatcherUnhandledException += delegate(object sender, System.Windows.Threading.DispatcherUnhandledExceptionEventArgs exArgs)
                     {
                         try { tray.Visible = false; } catch { }
@@ -179,7 +191,8 @@ namespace EdgeDock
                         try { tray.Visible = false; } catch { }
                     };
 
-                    tray.Icon = CreateTrayIcon();
+                    trayIconObj = CreateTrayIcon();
+                    tray.Icon = trayIconObj;
                     tray.Text = "Dockly — Pure Liquid Workspace";
                     tray.Visible = true;
 
@@ -229,7 +242,10 @@ namespace EdgeDock
 
                     dockWindow.OpenManagerRequested += delegate
                     {
-                        dockWindow.Dispatcher.BeginInvoke(openControlCenter);
+                        if (!dockWindow.Dispatcher.HasShutdownStarted && !dockWindow.Dispatcher.HasShutdownFinished)
+                        {
+                            dockWindow.Dispatcher.BeginInvoke(openControlCenter);
+                        }
                     };
 
                     dockWindow.ConfigMutated += delegate
@@ -246,16 +262,23 @@ namespace EdgeDock
 
                     tray.DoubleClick += delegate
                     {
-                        dockWindow.Dispatcher.BeginInvoke(openControlCenter);
+                        if (!dockWindow.Dispatcher.HasShutdownStarted && !dockWindow.Dispatcher.HasShutdownFinished)
+                        {
+                            dockWindow.Dispatcher.BeginInvoke(openControlCenter);
+                        }
                     };
 
-                    System.Windows.Forms.ContextMenuStrip menu = new System.Windows.Forms.ContextMenuStrip();
+                    menu = new System.Windows.Forms.ContextMenuStrip();
 
                     System.Windows.Forms.ToolStripMenuItem openMgrItem = new System.Windows.Forms.ToolStripMenuItem("Open Dock Manager...");
-                    openMgrItem.Font = new Font(menu.Font, System.Drawing.FontStyle.Bold);
+                    boldFont = new Font(menu.Font, System.Drawing.FontStyle.Bold);
+                    openMgrItem.Font = boldFont;
                     openMgrItem.Click += delegate
                     {
-                        dockWindow.Dispatcher.BeginInvoke(openControlCenter);
+                        if (!dockWindow.Dispatcher.HasShutdownStarted && !dockWindow.Dispatcher.HasShutdownFinished)
+                        {
+                            dockWindow.Dispatcher.BeginInvoke(openControlCenter);
+                        }
                     };
                     menu.Items.Add(openMgrItem);
 
@@ -264,7 +287,14 @@ namespace EdgeDock
                     System.Windows.Forms.ToolStripMenuItem showItem = new System.Windows.Forms.ToolStripMenuItem("Show Dock");
                     showItem.Click += delegate
                     {
-                        dockWindow.Dispatcher.Invoke(new Action(dockWindow.ShowDockFromTray));
+                        try
+                        {
+                            if (!dockWindow.Dispatcher.HasShutdownStarted && !dockWindow.Dispatcher.HasShutdownFinished)
+                            {
+                                dockWindow.Dispatcher.Invoke(new Action(dockWindow.ShowDockFromTray));
+                            }
+                        }
+                        catch { }
                     };
                     menu.Items.Add(showItem);
 
@@ -315,10 +345,17 @@ namespace EdgeDock
                     };
                     liveBackdropItem.Click += delegate
                     {
-                        dockWindow.Dispatcher.Invoke(new Action(delegate
+                        try
                         {
-                            dockWindow.SetLiveBackdropEnabled(liveBackdropItem.Checked);
-                        }));
+                            if (!dockWindow.Dispatcher.HasShutdownStarted && !dockWindow.Dispatcher.HasShutdownFinished)
+                            {
+                                dockWindow.Dispatcher.Invoke(new Action(delegate
+                                {
+                                    dockWindow.SetLiveBackdropEnabled(liveBackdropItem.Checked);
+                                }));
+                            }
+                        }
+                        catch { }
                     };
                     menu.Items.Add(liveBackdropItem);
 
@@ -327,14 +364,15 @@ namespace EdgeDock
                     {
                         try
                         {
-                            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-                            string rootDir = Path.GetPathRoot(baseDir);
-                            if (!string.IsNullOrEmpty(baseDir) &&
-                                !string.Equals(baseDir, rootDir, StringComparison.OrdinalIgnoreCase))
+                            string stateDir = ConfigStore.GetStateDirectory();
+                            if (string.IsNullOrEmpty(stateDir)) stateDir = AppDomain.CurrentDomain.BaseDirectory;
+                            string rootDir = Path.GetPathRoot(stateDir);
+                            if (!string.IsNullOrEmpty(stateDir) &&
+                                !string.Equals(stateDir, rootDir, StringComparison.OrdinalIgnoreCase))
                             {
-                                baseDir = baseDir.TrimEnd('\\', '/');
+                                stateDir = stateDir.TrimEnd('\\', '/');
                             }
-                            Process.Start("explorer.exe", "\"" + baseDir + "\"");
+                            using (Process p = Process.Start("explorer.exe", "\"" + stateDir + "\"")) { }
                         }
                         catch { }
                     };
@@ -343,39 +381,53 @@ namespace EdgeDock
                     System.Windows.Forms.ToolStripMenuItem reloadCfg = new System.Windows.Forms.ToolStripMenuItem("Reload Config");
                     reloadCfg.Click += delegate
                     {
-                        dockWindow.Dispatcher.Invoke(new Action(() =>
+                        try
                         {
-                            dockWindow.ReloadConfig();
-                            if (controlCenter != null) controlCenter.RefreshFromDisk();
-                        }));
+                            if (!dockWindow.Dispatcher.HasShutdownStarted && !dockWindow.Dispatcher.HasShutdownFinished)
+                            {
+                                dockWindow.Dispatcher.Invoke(new Action(() =>
+                                {
+                                    dockWindow.ReloadConfig();
+                                    if (controlCenter != null) controlCenter.RefreshFromDisk();
+                                }));
+                            }
+                        }
+                        catch { }
                     };
                     menu.Items.Add(reloadCfg);
 
                     menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
 
-                    EventWaitHandle reloadEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ReloadEventName);
-                    EventWaitHandle openUiEvent = new EventWaitHandle(false, EventResetMode.AutoReset, OpenUiEventName);
-                    bool stopReloadListener = false;
+                    Interlocked.Exchange(ref _stopReloadListener, 0);
+                    reloadEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ReloadEventName);
+                    openUiEvent = new EventWaitHandle(false, EventResetMode.AutoReset, OpenUiEventName);
 
                     System.Windows.Forms.ToolStripMenuItem exitItem = new System.Windows.Forms.ToolStripMenuItem("Exit");
                     exitItem.Click += delegate
                     {
-                        stopReloadListener = true;
-                        try { reloadEvent.Set(); }
+                        Interlocked.Exchange(ref _stopReloadListener, 1);
+                        try { if (reloadEvent != null) reloadEvent.Set(); }
                         catch { }
-                        try { openUiEvent.Set(); }
+                        try { if (openUiEvent != null) openUiEvent.Set(); }
                         catch { }
                         tray.Visible = false;
-                        dockWindow.Dispatcher.Invoke(new Action(() =>
+                        try
                         {
-                            if (controlCenter != null)
+                            if (!dockWindow.Dispatcher.HasShutdownStarted && !dockWindow.Dispatcher.HasShutdownFinished)
                             {
-                                try { controlCenter.Close(); }
-                                catch { }
+                                dockWindow.Dispatcher.Invoke(new Action(() =>
+                                {
+                                    if (controlCenter != null)
+                                    {
+                                        try { controlCenter.Close(); }
+                                        catch { }
+                                    }
+                                    dockWindow.Close();
+                                    app.Shutdown();
+                                }));
                             }
-                            dockWindow.Close();
-                            app.Shutdown();
-                        }));
+                        }
+                        catch { }
                     };
                     menu.Items.Add(exitItem);
 
@@ -388,15 +440,16 @@ namespace EdgeDock
 
                     tray.ContextMenuStrip = menu;
 
-                    Thread reloadThread = new Thread(delegate()
+                    reloadThread = new Thread(delegate()
                     {
                         WaitHandle[] handles = new WaitHandle[] { reloadEvent, openUiEvent };
-                        while (!stopReloadListener)
+                        while (Volatile.Read(ref _stopReloadListener) == 0)
                         {
                             try
                             {
                                 int signaled = WaitHandle.WaitAny(handles);
-                                if (stopReloadListener) break;
+                                if (Volatile.Read(ref _stopReloadListener) != 0) break;
+                                if (dockWindow.Dispatcher.HasShutdownStarted || dockWindow.Dispatcher.HasShutdownFinished) break;
                                 if (signaled == 1)
                                 {
                                     dockWindow.Dispatcher.BeginInvoke(openControlCenter);
@@ -407,33 +460,80 @@ namespace EdgeDock
                             {
                                 break;
                             }
-                            if (stopReloadListener) break;
+                            if (Volatile.Read(ref _stopReloadListener) != 0) break;
 
-                            dockWindow.Dispatcher.BeginInvoke(new Action(() =>
+                            try
                             {
-                                dockWindow.ReloadConfig();
-                                if (controlCenter != null) controlCenter.RefreshFromDisk();
-                                TryShowLastAddedBalloon(tray);
-                            }));
+                                if (!dockWindow.Dispatcher.HasShutdownStarted && !dockWindow.Dispatcher.HasShutdownFinished)
+                                {
+                                    dockWindow.Dispatcher.BeginInvoke(new Action(() =>
+                                    {
+                                        dockWindow.ReloadConfig();
+                                        if (controlCenter != null) controlCenter.RefreshFromDisk();
+                                        TryShowLastAddedBalloon(tray);
+                                    }));
+                                }
+                            }
+                            catch { }
                         }
                     });
                     reloadThread.IsBackground = true;
                     reloadThread.Start();
 
-                    dockWindow.Dispatcher.BeginInvoke(new Action(() =>
+                    if (!dockWindow.Dispatcher.HasShutdownStarted && !dockWindow.Dispatcher.HasShutdownFinished)
                     {
-                        dockWindow.ShowWelcomePeek();
-                        if (!isAutoStart)
+                        dockWindow.Dispatcher.BeginInvoke(new Action(() =>
                         {
-                            openControlCenter();
-                        }
-                    }));
+                            dockWindow.ShowWelcomePeek();
+                            if (!isAutoStart)
+                            {
+                                openControlCenter();
+                            }
+                        }));
+                    }
                     app.Run();
-                    stopReloadListener = true;
-                    try { reloadEvent.Set(); }
-                    catch { }
-                    reloadEvent.Dispose();
-                    openUiEvent.Dispose();
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref _stopReloadListener, 1);
+                        try { if (reloadEvent != null) reloadEvent.Set(); } catch { }
+                        try { if (openUiEvent != null) openUiEvent.Set(); } catch { }
+                        if (reloadThread != null && reloadThread.IsAlive)
+                        {
+                            try { reloadThread.Join(1000); } catch { }
+                        }
+                        if (reloadEvent != null)
+                        {
+                            try { reloadEvent.Dispose(); } catch { }
+                        }
+                        if (openUiEvent != null)
+                        {
+                            try { openUiEvent.Dispose(); } catch { }
+                        }
+                        try { tray.Visible = false; } catch { }
+                        try { tray.ContextMenuStrip = null; } catch { }
+                        try { tray.Icon = null; } catch { }
+                        if (menu != null)
+                        {
+                            try { menu.Dispose(); } catch { }
+                        }
+                        if (boldFont != null)
+                        {
+                            try { boldFont.Dispose(); } catch { }
+                        }
+                        if (trayIconObj != null)
+                        {
+                            try { trayIconObj.Dispose(); } catch { }
+                        }
+                    }
+                }
+                }
+                finally
+                {
+                    if (createdNew)
+                    {
+                        try { mutex.ReleaseMutex(); } catch { }
+                    }
                 }
             }
         }
@@ -541,8 +641,10 @@ namespace EdgeDock
                 string startupMarker = Path.Combine(stateDir, ".startup_initialized");
                 if (!File.Exists(startupMarker))
                 {
-                    StartupManager.SetEnabled(AppName, exePath, true);
-                    File.WriteAllText(startupMarker, "1");
+                    if (StartupManager.SetEnabled(AppName, exePath, true))
+                    {
+                        File.WriteAllText(startupMarker, "1");
+                    }
                 }
             }
             catch { }
@@ -576,9 +678,10 @@ namespace EdgeDock
                 File.Delete(markerPath);
 
                 if (string.IsNullOrWhiteSpace(raw)) return;
-                string[] parts = raw.Split('|');
-                string name = parts.Length > 0 ? parts[0].Trim() : string.Empty;
-                string cat = parts.Length > 1 ? parts[1].Trim() : string.Empty;
+                int sep = raw.IndexOf('|');
+                if (sep <= 0 || sep >= raw.Length - 1) return;
+                string name = raw.Substring(0, sep).Trim();
+                string cat = raw.Substring(sep + 1).Trim();
                 if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(cat))
                 {
                     tray.ShowBalloonTip(2000, "Dockly", "Added '" + name + "' to " + cat, System.Windows.Forms.ToolTipIcon.Info);

@@ -19,32 +19,71 @@ namespace EdgeDock
             if (string.IsNullOrWhiteSpace(rawPath)) return false;
             string trimmed = rawPath.Trim().Trim('"').Trim();
             if (string.IsNullOrWhiteSpace(trimmed)) return false;
+            for (int i = 0; i < trimmed.Length; i++)
+            {
+                if (char.IsControl(trimmed[i])) return false;
+            }
 
             if (trimmed.StartsWith("file:", StringComparison.OrdinalIgnoreCase)) return false;
             if (IconExtractor.IsUncPath(trimmed)) return false;
 
             if (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-                trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
-                trimmed.StartsWith("ms-settings:", StringComparison.OrdinalIgnoreCase) ||
-                trimmed.StartsWith("shell:", StringComparison.OrdinalIgnoreCase))
+                trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
             {
+                Uri parsed;
+                if (Uri.TryCreate(trimmed, UriKind.Absolute, out parsed) &&
+                    (parsed.Scheme == Uri.UriSchemeHttp || parsed.Scheme == Uri.UriSchemeHttps) &&
+                    !string.IsNullOrWhiteSpace(parsed.Host))
+                {
+                    normalizedTarget = parsed.AbsoluteUri;
+                    return true;
+                }
+                return false;
+            }
+
+            if (trimmed.StartsWith("ms-settings:", StringComparison.OrdinalIgnoreCase))
+            {
+                if (trimmed.IndexOfAny(new char[] { ' ', '\t', '\r', '\n', '"' }) >= 0) return false;
                 normalizedTarget = trimmed;
+                return true;
+            }
+
+            if (trimmed.StartsWith("shell:", StringComparison.OrdinalIgnoreCase))
+            {
+                string knownFolder = trimmed.Substring("shell:".Length);
+                if (string.IsNullOrEmpty(knownFolder)) return false;
+                for (int i = 0; i < knownFolder.Length; i++)
+                {
+                    char c = knownFolder[i];
+                    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                          (c >= '0' && c <= '9') || c == '_' || c == '-'))
+                    {
+                        return false;
+                    }
+                }
+                normalizedTarget = "shell:" + knownFolder;
                 return true;
             }
 
             try
             {
-                if (File.Exists(trimmed))
+                if (!Path.IsPathRooted(trimmed)) return false;
+                if (trimmed.Length > 2 && trimmed.IndexOf(':', 2) >= 0) return false;
+
+                string full = Path.GetFullPath(trimmed);
+                if (IconExtractor.IsUncPath(full)) return false;
+
+                if (File.Exists(full))
                 {
-                    normalizedTarget = trimmed;
-                    string parent = Path.GetDirectoryName(trimmed);
+                    normalizedTarget = full;
+                    string parent = Path.GetDirectoryName(full);
                     if (!string.IsNullOrEmpty(parent)) workingDirectory = parent;
                     return true;
                 }
-                if (Directory.Exists(trimmed))
+                if (Directory.Exists(full))
                 {
-                    normalizedTarget = trimmed;
-                    workingDirectory = trimmed;
+                    normalizedTarget = full;
+                    workingDirectory = full;
                     return true;
                 }
             }
@@ -77,7 +116,7 @@ namespace EdgeDock
                 {
                     psi.WorkingDirectory = workDir;
                 }
-                Process.Start(psi);
+                using (Process p = Process.Start(psi)) { }
                 return true;
             }
             catch (Exception ex)
@@ -129,10 +168,20 @@ namespace EdgeDock
         private static readonly object StateDirLock = new object();
         private static string _cachedStateDir;
 
-        private static readonly JavaScriptSerializer Serializer = new JavaScriptSerializer
+        private static readonly string[] ReservedDeviceNames = new string[]
         {
-            MaxJsonLength = 4 * 1024 * 1024
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
         };
+
+        private static JavaScriptSerializer CreateSerializer()
+        {
+            return new JavaScriptSerializer
+            {
+                MaxJsonLength = 4 * 1024 * 1024
+            };
+        }
 
         [DllImport("shell32.dll")]
         private static extern int SHGetKnownFolderPath(ref Guid rfid, uint dwFlags, IntPtr hToken, out IntPtr ppszPath);
@@ -160,8 +209,20 @@ namespace EdgeDock
                 }
                 sb.Append(bad ? '_' : ch);
             }
-            string cleaned = sb.ToString().Trim().TrimEnd('.');
-            return string.IsNullOrWhiteSpace(cleaned) ? "General" : cleaned;
+            string cleaned = sb.ToString().Trim().TrimEnd('.').Trim();
+            if (string.IsNullOrWhiteSpace(cleaned)) return "General";
+
+            int dot = cleaned.IndexOf('.');
+            string basePart = dot >= 0 ? cleaned.Substring(0, dot).TrimEnd() : cleaned;
+            for (int i = 0; i < ReservedDeviceNames.Length; i++)
+            {
+                if (string.Equals(basePart, ReservedDeviceNames[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    cleaned = "_" + cleaned;
+                    break;
+                }
+            }
+            return cleaned;
         }
 
         public static string GetCategoryFolder(DockCategory cat)
@@ -223,17 +284,19 @@ namespace EdgeDock
                    string.Equals(themeId, "astrolabe", StringComparison.OrdinalIgnoreCase);
         }
 
-        private static DockConfig TryReadConfigFile(string filePath, out bool wasCorrupt)
+        private static DockConfig TryReadConfigFile(string filePath, out bool wasCorrupt, out bool wasLocked)
         {
             wasCorrupt = false;
+            wasLocked = false;
             if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return null;
 
+            bool hadIoError = false;
             for (int attempt = 0; attempt < 3; attempt++)
             {
                 try
                 {
                     string json = File.ReadAllText(filePath, Encoding.UTF8);
-                    DockConfig loaded = Serializer.Deserialize<DockConfig>(json);
+                    DockConfig loaded = CreateSerializer().Deserialize<DockConfig>(json);
                     if (loaded != null && loaded.Categories != null)
                     {
                         return loaded;
@@ -243,6 +306,7 @@ namespace EdgeDock
                 }
                 catch (IOException)
                 {
+                    hadIoError = true;
                     if (attempt < 2) Thread.Sleep(40);
                 }
                 catch
@@ -251,6 +315,7 @@ namespace EdgeDock
                     return null;
                 }
             }
+            if (hadIoError) wasLocked = true;
             return null;
         }
 
@@ -267,17 +332,63 @@ namespace EdgeDock
                     catch (AbandonedMutexException) { acquired = true; }
 
                     bool primaryCorrupt;
-                    DockConfig loaded = TryReadConfigFile(path, out primaryCorrupt);
+                    bool primaryLocked;
+                    DockConfig loaded = TryReadConfigFile(path, out primaryCorrupt, out primaryLocked);
+
+                    if (loaded == null && primaryLocked)
+                    {
+                        bool bakCorrupt;
+                        bool bakLocked;
+                        DockConfig fromBak = TryReadConfigFile(bakPath, out bakCorrupt, out bakLocked);
+                        if (fromBak != null && fromBak.Categories != null)
+                        {
+                            if (string.IsNullOrWhiteSpace(fromBak.DockTheme) || !IsValidThemeId(fromBak.DockTheme))
+                            {
+                                fromBak.DockTheme = "liquid-glass";
+                            }
+                            SyncWithDockFolders(fromBak);
+                            return fromBak;
+                        }
+
+                        DockConfig fallback = CreateDefaultSeed();
+                        SyncWithDockFolders(fallback);
+                        return fallback;
+                    }
+
+                    if (!acquired)
+                    {
+                        if (loaded == null && File.Exists(bakPath))
+                        {
+                            bool bakCorrupt;
+                            bool bakLocked;
+                            loaded = TryReadConfigFile(bakPath, out bakCorrupt, out bakLocked);
+                        }
+                        if (loaded != null && loaded.Categories != null)
+                        {
+                            if (string.IsNullOrWhiteSpace(loaded.DockTheme) || !IsValidThemeId(loaded.DockTheme))
+                            {
+                                loaded.DockTheme = "liquid-glass";
+                            }
+                            SyncWithDockFolders(loaded);
+                            return loaded;
+                        }
+                        DockConfig memSeed = CreateDefaultSeed();
+                        SyncWithDockFolders(memSeed);
+                        return memSeed;
+                    }
+
                     if (loaded == null && primaryCorrupt)
                     {
                         try { File.Copy(path, path + ".corrupt.bak", true); } catch { }
                         bool bakCorrupt;
-                        loaded = TryReadConfigFile(bakPath, out bakCorrupt);
+                        bool bakLocked;
+                        loaded = TryReadConfigFile(bakPath, out bakCorrupt, out bakLocked);
                     }
                     else if (loaded == null && !File.Exists(path) && File.Exists(bakPath))
                     {
                         bool bakCorrupt;
-                        loaded = TryReadConfigFile(bakPath, out bakCorrupt);
+                        bool bakLocked;
+                        loaded = TryReadConfigFile(bakPath, out bakCorrupt, out bakLocked);
                     }
 
                     if (loaded != null && loaded.Categories != null)
@@ -319,6 +430,10 @@ namespace EdgeDock
                 {
                     try { acquired = mutex.WaitOne(3000); }
                     catch (AbandonedMutexException) { acquired = true; }
+                    if (!acquired)
+                    {
+                        throw new IOException("Timed out waiting for Dockly configuration lock.");
+                    }
                     SaveInternal(config);
                 }
                 finally
@@ -341,12 +456,19 @@ namespace EdgeDock
                 try { Directory.CreateDirectory(dir); } catch { }
             }
 
-            string json = FormatJson(Serializer.Serialize(config));
+            string json = FormatJson(CreateSerializer().Serialize(config));
             string tmpPath = path + ".tmp." + Guid.NewGuid().ToString("N");
             string bakPath = path + ".bak";
             try
             {
-                File.WriteAllText(tmpPath, json, new UTF8Encoding(false));
+                using (FileStream fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+                using (StreamWriter sw = new StreamWriter(fs, new UTF8Encoding(false)))
+                {
+                    sw.Write(json);
+                    sw.Flush();
+                    fs.Flush(true);
+                }
+
                 if (File.Exists(path))
                 {
                     try
@@ -459,12 +581,23 @@ namespace EdgeDock
         public static string CleanDisplayName(string path)
         {
             if (string.IsNullOrWhiteSpace(path)) return "";
-            if (Directory.Exists(path))
+            string trimmed = path.Trim().Trim('"');
+            string withoutSlash = trimmed.TrimEnd('\\', '/');
+            if (withoutSlash.Length == 2 && char.IsLetter(withoutSlash[0]) && withoutSlash[1] == ':')
             {
-                return new DirectoryInfo(path).Name;
+                return "Drive " + char.ToUpperInvariant(withoutSlash[0]);
             }
-            string fileName = Path.GetFileName(path);
-            if (string.IsNullOrEmpty(fileName)) return path;
+            try
+            {
+                if (Directory.Exists(trimmed))
+                {
+                    string dirName = new DirectoryInfo(trimmed).Name;
+                    return string.IsNullOrWhiteSpace(dirName) ? trimmed : dirName.TrimEnd('\\', '/');
+                }
+            }
+            catch { }
+            string fileName = Path.GetFileName(trimmed);
+            if (string.IsNullOrEmpty(fileName)) return trimmed;
             if (fileName.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
             {
                 return fileName.Substring(0, fileName.Length - 4);
@@ -492,11 +625,25 @@ namespace EdgeDock
             }
         }
 
+        private static string NormalizeDirectoryPath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return string.Empty;
+            try
+            {
+                return Path.GetFullPath(path.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            }
+            catch
+            {
+                return path.Trim().TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            }
+        }
+
         private static bool SyncWithDockFolders(DockConfig cfg)
         {
             Normalize(cfg);
             bool changed = false;
-            string dockRoot = GetDockRootFolder();
+            string dockRoot = NormalizeDirectoryPath(GetDockRootFolder());
+            string dockRootPrefix = dockRoot + Path.DirectorySeparatorChar;
             HashSet<string> knownFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             for (int i = cfg.Categories.Count - 1; i >= 0; i--)
@@ -513,8 +660,9 @@ namespace EdgeDock
                 }
                 else
                 {
-                    bool isInsideRoot = cat.FolderPath.StartsWith(dockRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
-                    if (isInsideRoot && !Directory.Exists(cat.FolderPath))
+                    string fullCatPath = NormalizeDirectoryPath(cat.FolderPath);
+                    bool isInsideRoot = fullCatPath.StartsWith(dockRootPrefix, StringComparison.OrdinalIgnoreCase);
+                    if (isInsideRoot && !Directory.Exists(fullCatPath) && (cat.Items == null || cat.Items.Count == 0))
                     {
                         cfg.Categories.RemoveAt(i);
                         changed = true;
@@ -522,7 +670,7 @@ namespace EdgeDock
                     }
                 }
 
-                knownFolders.Add(cat.FolderPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                knownFolders.Add(NormalizeDirectoryPath(cat.FolderPath));
             }
 
             try
@@ -544,7 +692,7 @@ namespace EdgeDock
                     if ((di.Attributes & FileAttributes.Hidden) != 0 || (di.Attributes & FileAttributes.System) != 0)
                         continue;
 
-                    string norm = dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    string norm = NormalizeDirectoryPath(dir);
                     if (knownFolders.Contains(norm)) continue;
 
                     string id = MakeSlug(di.Name);

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
@@ -11,8 +12,9 @@ namespace EdgeDock
 {
     public static class IconExtractor
     {
-        private static readonly Dictionary<string, BitmapSource> Cache =
-            new Dictionary<string, BitmapSource>(StringComparer.OrdinalIgnoreCase);
+        private static readonly ConcurrentDictionary<string, BitmapSource> Cache =
+            new ConcurrentDictionary<string, BitmapSource>(StringComparer.OrdinalIgnoreCase);
+        private static readonly object ImageListLock = new object();
 
         public static void ClearCache()
         {
@@ -28,7 +30,7 @@ namespace EdgeDock
         private const int SHIL_JUMBO = 0x4;      // 256x256
         private const int ILD_TRANSPARENT = 0x00000001;
 
-        private static Guid IID_IImageList = new Guid("46EB5926-582E-4017-9FDF-E8998DAA0950");
+        private static readonly Guid IID_IImageList = new Guid("46EB5926-582E-4017-9FDF-E8998DAA0950");
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         private struct SHFILEINFO
@@ -66,7 +68,7 @@ namespace EdgeDock
             uint uFlags);
 
         [DllImport("shell32.dll", EntryPoint = "#727")]
-        private static extern int SHGetImageList(int iImageList, ref Guid riid, ref IImageList ppv);
+        private static extern int SHGetImageList(int iImageList, ref Guid riid, out IImageList ppv);
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
         private static extern uint ExtractIconEx(
@@ -128,8 +130,8 @@ namespace EdgeDock
             if (IsUncPath(customIconPath)) customIconPath = null;
             if (IsUncPath(path)) return null;
 
-            string lookupKey = !string.IsNullOrWhiteSpace(customIconPath) ? customIconPath : path;
-            if (string.IsNullOrWhiteSpace(lookupKey)) return null;
+            string lookupKey = (customIconPath ?? string.Empty).Trim() + "|" + (path ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(customIconPath) && string.IsNullOrWhiteSpace(path)) return null;
 
             BitmapSource cached;
             if (Cache.TryGetValue(lookupKey, out cached))
@@ -146,7 +148,7 @@ namespace EdgeDock
 
             if (result == null)
             {
-                if (IsWebUrl(path))
+                if (string.IsNullOrWhiteSpace(path) || IsWebUrl(path))
                 {
                     return null;
                 }
@@ -197,10 +199,35 @@ namespace EdgeDock
             if (result != null)
             {
                 if (!result.IsFrozen) result.Freeze();
+                if (Cache.Count >= 512 && !Cache.ContainsKey(lookupKey))
+                {
+                    Cache.Clear();
+                }
                 Cache[lookupKey] = result;
             }
 
             return result;
+        }
+
+        private static void ParseIconResourceSpec(string rawSpec, out string filePath, out int iconIndex)
+        {
+            filePath = null;
+            iconIndex = 0;
+            if (string.IsNullOrWhiteSpace(rawSpec)) return;
+
+            string trimmed = rawSpec.Trim();
+            int comma = trimmed.LastIndexOf(',');
+            if (comma > 0)
+            {
+                int parsed;
+                if (int.TryParse(trimmed.Substring(comma + 1).Trim(), out parsed))
+                {
+                    iconIndex = parsed;
+                    filePath = trimmed.Substring(0, comma).Trim().Trim('"');
+                    return;
+                }
+            }
+            filePath = trimmed.Trim('"');
         }
 
         private static BitmapSource TryExtractShortcutIcon(string lnkPath, out bool blockedByUnc)
@@ -222,19 +249,21 @@ namespace EdgeDock
                 shortcutObj = shell.CreateShortcut(lnkPath);
                 dynamic shortcut = shortcutObj;
                 string iconLoc = shortcut.IconLocation as string;
-                string target = shortcut.TargetPath as string;
+                string rawTarget = shortcut.TargetPath as string;
+                string target = !string.IsNullOrWhiteSpace(rawTarget)
+                    ? Environment.ExpandEnvironmentVariables(rawTarget.Trim().Trim('"'))
+                    : null;
 
                 string iconFile = null;
                 int iconIndex = 0;
 
                 if (!string.IsNullOrWhiteSpace(iconLoc))
                 {
-                    string[] parts = iconLoc.Split(',');
-                    iconFile = Environment.ExpandEnvironmentVariables(parts[0].Trim().Trim('"'));
-                    if (parts.Length > 1)
+                    string parsedIconFile;
+                    ParseIconResourceSpec(iconLoc, out parsedIconFile, out iconIndex);
+                    if (!string.IsNullOrWhiteSpace(parsedIconFile))
                     {
-                        int parsed;
-                        if (int.TryParse(parts[1].Trim(), out parsed)) iconIndex = parsed;
+                        iconFile = Environment.ExpandEnvironmentVariables(parsedIconFile);
                     }
                 }
 
@@ -310,7 +339,8 @@ namespace EdgeDock
             try
             {
                 string iniPath = Path.Combine(folderPath, "desktop.ini");
-                if (!File.Exists(iniPath)) return null;
+                FileInfo iniInfo = new FileInfo(iniPath);
+                if (!iniInfo.Exists || iniInfo.Length > 65536) return null;
 
                 string[] lines = File.ReadAllLines(iniPath);
                 string iconResource = null;
@@ -340,13 +370,11 @@ namespace EdgeDock
 
                 if (!string.IsNullOrWhiteSpace(iconResource))
                 {
-                    string[] parts = iconResource.Split(',');
-                    iconFile = parts[0].Trim().Trim('"');
-                    if (parts.Length > 1)
-                    {
-                        int parsed;
-                        if (int.TryParse(parts[1].Trim(), out parsed)) iconIndex = parsed;
-                    }
+                    int parsedIndex;
+                    string parsedFile;
+                    ParseIconResourceSpec(iconResource, out parsedFile, out parsedIndex);
+                    iconFile = parsedFile;
+                    iconIndex = parsedIndex;
                 }
 
                 if (string.IsNullOrWhiteSpace(iconFile)) return null;
@@ -387,8 +415,11 @@ namespace EdgeDock
                 string ext = Path.GetExtension(sourceIconPath).ToLowerInvariant();
                 if (ext == ".ico")
                 {
-                    if (File.Exists(icoDest)) File.SetAttributes(icoDest, FileAttributes.Normal);
-                    File.Copy(sourceIconPath, icoDest, true);
+                    if (!string.Equals(Path.GetFullPath(sourceIconPath), Path.GetFullPath(icoDest), StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (File.Exists(icoDest)) File.SetAttributes(icoDest, FileAttributes.Normal);
+                        File.Copy(sourceIconPath, icoDest, true);
+                    }
                 }
                 else
                 {
@@ -478,8 +509,7 @@ namespace EdgeDock
                 else
                 {
                     IntPtr[] large = new IntPtr[1];
-                    IntPtr[] small = new IntPtr[1];
-                    uint count = ExtractIconEx(filePath, iconIndex, large, small, 1);
+                    uint count = ExtractIconEx(filePath, iconIndex, large, null, 1);
                     if (count > 0 && large[0] != IntPtr.Zero)
                     {
                         try
@@ -494,10 +524,8 @@ namespace EdgeDock
                         finally
                         {
                             DestroyIcon(large[0]);
-                            if (small[0] != IntPtr.Zero) DestroyIcon(small[0]);
                         }
                     }
-                    if (small[0] != IntPtr.Zero) DestroyIcon(small[0]);
                 }
             }
             catch
@@ -510,7 +538,7 @@ namespace EdgeDock
         private static string ResolveTargetPath(string path)
         {
             if (string.IsNullOrWhiteSpace(path)) return path;
-            string trimmed = path.Trim().Trim('"');
+            string trimmed = Environment.ExpandEnvironmentVariables(path.Trim().Trim('"'));
             if (IsUncPath(trimmed)) return string.Empty;
 
             if (trimmed.StartsWith("ms-settings:", StringComparison.OrdinalIgnoreCase))
@@ -543,7 +571,7 @@ namespace EdgeDock
                     foreach (string d in dirs)
                     {
                         if (string.IsNullOrWhiteSpace(d)) continue;
-                        string trimmedDir = d.Trim();
+                        string trimmedDir = Environment.ExpandEnvironmentVariables(d.Trim().Trim('"'));
                         if (IsUncPath(trimmedDir)) continue;
                         try
                         {
@@ -588,35 +616,32 @@ namespace EdgeDock
             int[] sizes = new int[] { SHIL_EXTRALARGE, SHIL_JUMBO };
             foreach (int sizeFlag in sizes)
             {
-                IImageList imgList = null;
-                int hr = SHGetImageList(sizeFlag, ref IID_IImageList, ref imgList);
-                if (hr == 0 && imgList != null)
+                IntPtr hIcon = IntPtr.Zero;
+                int hrIcon = -1;
+                lock (ImageListLock)
                 {
-                    IntPtr hIcon = IntPtr.Zero;
-                    int hrIcon;
-                    try
+                    IImageList imgList;
+                    Guid iid = IID_IImageList;
+                    int hr = SHGetImageList(sizeFlag, ref iid, out imgList);
+                    if (hr == 0 && imgList != null)
                     {
                         hrIcon = imgList.GetIcon(iIcon, ILD_TRANSPARENT, ref hIcon);
                     }
+                }
+                if (hrIcon == 0 && hIcon != IntPtr.Zero)
+                {
+                    try
+                    {
+                        BitmapSource src = Imaging.CreateBitmapSourceFromHIcon(
+                            hIcon,
+                            Int32Rect.Empty,
+                            BitmapSizeOptions.FromEmptyOptions());
+                        src.Freeze();
+                        return src;
+                    }
                     finally
                     {
-                        try { Marshal.ReleaseComObject(imgList); } catch { }
-                    }
-                    if (hrIcon == 0 && hIcon != IntPtr.Zero)
-                    {
-                        try
-                        {
-                            BitmapSource src = Imaging.CreateBitmapSourceFromHIcon(
-                                hIcon,
-                                Int32Rect.Empty,
-                                BitmapSizeOptions.FromEmptyOptions());
-                            src.Freeze();
-                            return src;
-                        }
-                        finally
-                        {
-                            DestroyIcon(hIcon);
-                        }
+                        DestroyIcon(hIcon);
                     }
                 }
             }

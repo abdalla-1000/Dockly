@@ -3,15 +3,19 @@ if (Get-Process -Name "Dockly" -ErrorAction SilentlyContinue) {
     throw "Dockly.exe is currently running. Please close Dockly before building."
 }
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$fw = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
+$fw = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319"
 $csc = Join-Path $fw "csc.exe"
+if (-not (Test-Path -LiteralPath $csc)) {
+    throw "csc.exe not found at: $csc"
+}
 $wpf = Join-Path $fw "WPF"
 $outExe = Join-Path $dir "Dockly.exe"
 $hlslPath = Join-Path $dir "WaterDroplet.hlsl"
 $psPath = Join-Path $dir "WaterDroplet.ps"
 
 # 1. Compile HLSL ps_2_0 pixel shader using built-in Windows d3dcompiler_47.dll
-Add-Type -TypeDefinition @"
+if (-not ("HlslCompiler" -as [type])) {
+    Add-Type -TypeDefinition @"
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -69,12 +73,14 @@ public static class HlslCompiler
     }
 }
 "@
+}
 
 [HlslCompiler]::Compile($hlslPath, $psPath, "ps_2_0")
 Write-Output "Compiled shader: $psPath"
 
 # 2. Compile WPF C# executable
 $sources = @(
+    (Join-Path $dir "AssemblyInfo.cs"),
     (Join-Path $dir "Models.cs"),
     (Join-Path $dir "IconExtractor.cs"),
     (Join-Path $dir "LiquidGlassSurface.cs"),
@@ -110,8 +116,8 @@ $argList = @(
     "/highentropyva+",
     "/out:$outExe"
 )
-if (Test-Path $icoPath) { $argList += "/win32icon:$icoPath" }
-if (Test-Path $manifestPath) { $argList += "/win32manifest:$manifestPath" }
+if (Test-Path -LiteralPath $icoPath) { $argList += "/win32icon:$icoPath" }
+if (Test-Path -LiteralPath $manifestPath) { $argList += "/win32manifest:$manifestPath" }
 foreach ($r in $refs) {
     $argList += "/reference:$r"
 }
@@ -125,51 +131,53 @@ if ($LASTEXITCODE -ne 0) {
 Write-Output "Built: $outExe"
 
 $shareDir = Join-Path $dir "Dockly-Shareable"
-New-Item -ItemType Directory -Force -Path $shareDir | Out-Null
-
-$staleFiles = @("config.json", ".context_menu_initialized", ".startup_initialized", ".wallpaper_applied", ".last_added.txt")
-foreach ($sf in $staleFiles) {
-    $sfPath = Join-Path $shareDir $sf
-    if (Test-Path $sfPath) { Remove-Item -Force $sfPath }
+if (Test-Path -LiteralPath $shareDir) {
+    Remove-Item -LiteralPath $shareDir -Recurse -Force
 }
-$staleItemsDir = Join-Path $shareDir "icons\items"
-if (Test-Path $staleItemsDir) { Remove-Item -Recurse -Force $staleItemsDir }
+$stageDir = Join-Path $shareDir "Dockly"
+New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
-Copy-Item -Force $outExe (Join-Path $shareDir "Dockly.exe")
-Copy-Item -Force $psPath (Join-Path $shareDir "WaterDroplet.ps")
+Copy-Item -LiteralPath $outExe -Destination (Join-Path $stageDir "Dockly.exe") -Force
+$exeConfigPath = Join-Path $dir "Dockly.exe.config"
+if (-not (Test-Path -LiteralPath $exeConfigPath)) {
+    throw "Missing Dockly.exe.config at: $exeConfigPath"
+}
+Copy-Item -LiteralPath $exeConfigPath -Destination (Join-Path $stageDir "Dockly.exe.config") -Force
+Copy-Item -LiteralPath $psPath -Destination (Join-Path $stageDir "WaterDroplet.ps") -Force
 $srcLicense = Join-Path $dir "LICENSE"
-if (Test-Path $srcLicense) {
-    Copy-Item -Force $srcLicense (Join-Path $shareDir "LICENSE")
+if (Test-Path -LiteralPath $srcLicense) {
+    Copy-Item -LiteralPath $srcLicense -Destination (Join-Path $stageDir "LICENSE") -Force
 }
 $srcIcons = Join-Path $dir "icons"
-$dstIcons = Join-Path $shareDir "icons"
-if (Test-Path $dstIcons) { Remove-Item -Recurse -Force $dstIcons }
-if (Test-Path $srcIcons) {
+$dstIcons = Join-Path $stageDir "icons"
+if (Test-Path -LiteralPath $srcIcons) {
     New-Item -ItemType Directory -Force -Path $dstIcons | Out-Null
-    Get-ChildItem -Path $srcIcons -File | Copy-Item -Force -Destination $dstIcons
+    Get-ChildItem -LiteralPath $srcIcons -File | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dstIcons $_.Name) -Force
+    }
 }
 $srcThemes = Join-Path $dir "themes"
-$dstThemes = Join-Path $shareDir "themes"
-if (Test-Path $dstThemes) { Remove-Item -Recurse -Force $dstThemes }
-if (Test-Path $srcThemes) {
-    Copy-Item -Recurse -Force $srcThemes $shareDir
+$dstThemes = Join-Path $stageDir "themes"
+if (Test-Path -LiteralPath $srcThemes) {
+    Copy-Item -LiteralPath $srcThemes -Destination $dstThemes -Recurse -Force
 }
 
 $readmeTxt = @'
-Dockly v1.0.0-beta (Public Beta) - Liquid Glass Edge Dock for Windows 11
-========================================================================
+Dockly v1.0.0-beta (Public Beta) - Liquid Glass Edge Dock for Windows 10 / 11
+=============================================================================
 
 Thank you for trying the Dockly Public Beta!
 If you run into any bugs or have feedback, please open an issue on GitHub:
 https://github.com/abdalla-1000/Dockly/issues
 
 Quick Start:
-1. Extract this entire folder to a permanent location (for example, C:\Dockly\)
+1. Extract this entire Dockly\ folder to a permanent location (for example, C:\Dockly\)
    before your first run so Windows startup and Explorer integration paths stay valid.
 2. Double-click Dockly.exe to launch.
    - Windows SmartScreen note: Because this public beta binary is not code-signed,
      Windows Defender SmartScreen may show a warning on first launch. Click
-     "More info" -> "Run anyway" (or build from source using:
+     "More info" -> "Run anyway" (or clone the source repository from
+     https://github.com/abdalla-1000/Dockly.git and run:
      powershell -ExecutionPolicy Bypass -File .\build.ps1).
 3. Move your cursor to the middle-right edge of your screen to reveal the dock.
 4. Double-click or right-click the Dockly icon in the Windows System Tray to open
@@ -178,7 +186,8 @@ Quick Start:
 
 Features:
 - Live folder sync: Drop folders or shortcuts into %USERPROFILE%\Dockly_Desktop
-  and Dockly updates categories automatically.
+  and Dockly updates categories automatically. If Dockly is run from a read-only
+  directory (such as Program Files), settings fall back to %LOCALAPPDATA%\Dockly.
 - Explorer right-click integration:
   * "Send to Dockly" (moves an item into a category)
   * "Make a shortcut in Dockly" (creates a .lnk shortcut without moving files)
@@ -190,30 +199,61 @@ Uninstall / Clean Removal:
   and remove its Scheduled Tasks, Run registry values, and Explorer context
   menu entries before deleting the folder:
   powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
+- Your synced shortcuts and folders in %USERPROFILE%\Dockly_Desktop are preserved
+  on uninstall so no personal files are deleted. State fallback data (if any)
+  lives in %LOCALAPPDATA%\Dockly.
 '@
-[System.IO.File]::WriteAllText((Join-Path $shareDir "README.txt"), $readmeTxt, [System.Text.UTF8Encoding]::new($false))
+[System.IO.File]::WriteAllText((Join-Path $stageDir "README.txt"), $readmeTxt, [System.Text.UTF8Encoding]::new($false))
 
 $uninstallPs1 = @'
-$ErrorActionPreference = "SilentlyContinue"
+$ErrorActionPreference = "Stop"
+$failed = @()
 
 Write-Output "Stopping Dockly..."
-Get-Process -Name "Dockly","EdgeDock" -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 500
+$procs = Get-Process -Name "Dockly","EdgeDock" -ErrorAction SilentlyContinue
+if ($procs) {
+    try {
+        $procs | Stop-Process -Force -ErrorAction Stop
+        Start-Sleep -Milliseconds 500
+        Write-Output "Stopped running Dockly processes."
+    }
+    catch {
+        $failed += "Stop process Dockly/EdgeDock: $($_.Exception.Message)"
+    }
+}
 
 foreach ($taskName in @("Dockly_FastStart", "EdgeDock_FastStart")) {
-    if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
-        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-        Write-Output "Removed Scheduled Task: $taskName"
+    $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    if ($task) {
+        try {
+            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop
+            Write-Output "Removed Scheduled Task: $taskName"
+        }
+        catch {
+            $failed += "Remove Scheduled Task '$taskName': $($_.Exception.Message)"
+        }
     }
 }
 
 $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-if (Test-Path $runKey) {
-    foreach ($valName in @("Dockly", "EdgeDock")) {
-        if ($null -ne (Get-ItemProperty -Path $runKey -Name $valName -ErrorAction SilentlyContinue)) {
-            Remove-ItemProperty -Path $runKey -Name $valName -ErrorAction SilentlyContinue
-            Write-Output "Removed Run registry entry: $valName"
+if (Test-Path -LiteralPath $runKey) {
+    try {
+        $runKeyObj = Get-Item -LiteralPath $runKey -ErrorAction Stop
+        $existingValues = $runKeyObj.GetValueNames()
+        foreach ($valName in @("Dockly", "EdgeDock")) {
+            if ($existingValues -contains $valName) {
+                try {
+                    Remove-ItemProperty -LiteralPath $runKey -Name $valName -ErrorAction Stop
+                    Write-Output "Removed Run registry entry: $valName"
+                }
+                catch {
+                    $failed += "Remove Run value '$valName': $($_.Exception.Message)"
+                }
+            }
         }
+    }
+    catch {
+        $failed += "Inspect Run registry key: $($_.Exception.Message)"
     }
 }
 
@@ -229,18 +269,32 @@ $ctxKeys = @(
 )
 foreach ($k in $ctxKeys) {
     if (Test-Path -LiteralPath $k) {
-        Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction SilentlyContinue
-        Write-Output "Removed context menu key: $k"
+        try {
+            Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction Stop
+            Write-Output "Removed context menu key: $k"
+        }
+        catch {
+            $failed += "Remove registry key '$k': $($_.Exception.Message)"
+        }
     }
 }
 
-Write-Output "Dockly stopped and Windows integration cleaned up."
-'@
-[System.IO.File]::WriteAllText((Join-Path $shareDir "uninstall.ps1"), $uninstallPs1, [System.Text.UTF8Encoding]::new($false))
+if ($failed.Count -gt 0) {
+    Write-Warning "Uninstall completed with $($failed.Count) error(s):"
+    foreach ($msg in $failed) {
+        Write-Warning "  - $msg"
+    }
+    exit 1
+}
 
-Write-Output "Synced to: $shareDir"
+Write-Output "Dockly stopped and Windows integration cleaned up cleanly."
+Write-Output "Your personal synced items in $env:USERPROFILE\Dockly_Desktop were preserved."
+'@
+[System.IO.File]::WriteAllText((Join-Path $stageDir "uninstall.ps1"), $uninstallPs1, [System.Text.UTF8Encoding]::new($false))
+
+Write-Output "Synced to: $stageDir"
 
 $zipPath = Join-Path $dir "Dockly-Shareable.zip"
-if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
-Compress-Archive -Path (Join-Path $shareDir "*") -DestinationPath $zipPath -Force
+if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+Compress-Archive -LiteralPath $stageDir -DestinationPath $zipPath -Force
 Write-Output "Packaged: $zipPath"

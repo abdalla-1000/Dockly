@@ -155,7 +155,7 @@ namespace EdgeDock
                 settings.DisallowStartIfOnBatteries = false;
                 settings.StopIfGoingOnBatteries = false;
                 settings.ExecutionTimeLimit = "PT0S";
-                settings.Priority = 4;
+                settings.Priority = 7;
                 settings.StartWhenAvailable = true;
                 settings.Enabled = true;
                 settings.AllowDemandStart = true;
@@ -167,7 +167,7 @@ namespace EdgeDock
                 string cleanExe = (exePath ?? string.Empty).Replace("\"", string.Empty);
                 action.Path = "\"" + cleanExe + "\"";
                 action.Arguments = "--autostart";
-                string workDir = Path.GetDirectoryName(exePath);
+                string workDir = string.IsNullOrEmpty(cleanExe) ? null : Path.GetDirectoryName(cleanExe);
                 if (!string.IsNullOrEmpty(workDir))
                 {
                     action.WorkingDirectory = workDir;
@@ -228,7 +228,8 @@ namespace EdgeDock
             }
             catch (COMException ex)
             {
-                if ((uint)ex.ErrorCode == 0x80070002) return true; // ERROR_FILE_NOT_FOUND
+                uint hr = (uint)ex.ErrorCode;
+                if (hr == 0x80070002 || hr == 0x80070003) return true; // ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
                 return false;
             }
             catch

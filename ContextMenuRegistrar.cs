@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -17,6 +18,7 @@ namespace EdgeDock
         public const string ShellVerbKeyName = "EdgeDockAdd";
         public const string SendSubMenuKeyName = "EdgeDockSendMenu";
         public const string SendShellVerbKeyName = "EdgeDockSend";
+        private const string TransferMutexName = @"Local\Dockly_Transfer_Mutex_v1";
 
         private static readonly string[] TargetClasses = new string[]
         {
@@ -29,13 +31,19 @@ namespace EdgeDock
         {
             try
             {
-                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(
-                    @"Software\Classes\*\shell\" + ShellVerbKeyName, false))
-                using (RegistryKey sendKey = Registry.CurrentUser.OpenSubKey(
-                    @"Software\Classes\*\shell\" + SendShellVerbKeyName, false))
+                string[] verbs = new string[] { ShellVerbKeyName, SendShellVerbKeyName };
+                for (int v = 0; v < verbs.Length; v++)
                 {
-                    return key != null && sendKey != null;
+                    for (int i = 0; i < TargetClasses.Length; i++)
+                    {
+                        using (RegistryKey key = Registry.CurrentUser.OpenSubKey(
+                            @"Software\Classes\" + TargetClasses[i] + @"\shell\" + verbs[v], false))
+                        {
+                            if (key == null) return false;
+                        }
+                    }
                 }
+                return true;
             }
             catch
             {
@@ -178,6 +186,7 @@ namespace EdgeDock
                 {
                 }
             }
+            _lastSyncSignature = null;
         }
 
         public static bool HandleMoveToCategoryCommand(
@@ -256,7 +265,7 @@ namespace EdgeDock
                 }
             }
 
-            if (matched == null)
+            if (matched == null || !string.IsNullOrWhiteSpace(matched.DirectActionPath))
             {
                 return false;
             }
@@ -276,61 +285,76 @@ namespace EdgeDock
                 addedName = normalizedPath;
             }
 
-            try
+            bool lockAcquired = false;
+            using (Mutex transferMutex = new Mutex(false, TransferMutexName))
             {
-                if (moveOriginal)
+                try
                 {
-                    string itemName = isDir
-                        ? new DirectoryInfo(normalizedPath).Name
-                        : Path.GetFileName(normalizedPath);
-                    string destPath = GetUniqueDestinationPath(destFolder, itemName, isDir);
+                    try { lockAcquired = transferMutex.WaitOne(5000); }
+                    catch (AbandonedMutexException) { lockAcquired = true; }
+                    if (!lockAcquired) return false;
 
-                    if (!string.Equals(
-                        Path.GetFullPath(normalizedPath).TrimEnd('\\'),
-                        Path.GetFullPath(destPath).TrimEnd('\\'),
-                        StringComparison.OrdinalIgnoreCase))
+                    if (moveOriginal)
                     {
-                        if (isDir)
+                        string itemName = isDir
+                            ? new DirectoryInfo(normalizedPath).Name
+                            : Path.GetFileName(normalizedPath);
+                        string destPath = GetUniqueDestinationPath(destFolder, itemName, isDir);
+
+                        if (!string.Equals(
+                            Path.GetFullPath(normalizedPath).TrimEnd('\\'),
+                            Path.GetFullPath(destPath).TrimEnd('\\'),
+                            StringComparison.OrdinalIgnoreCase))
                         {
-                            MoveDirectorySafe(normalizedPath, destPath);
+                            if (isDir)
+                            {
+                                MoveDirectorySafe(normalizedPath, destPath);
+                            }
+                            else
+                            {
+                                MoveFileSafe(normalizedPath, destPath);
+                            }
                         }
-                        else
-                        {
-                            MoveFileSafe(normalizedPath, destPath);
-                        }
-                    }
-                }
-                else
-                {
-                    if (isFile && normalizedPath.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
-                    {
-                        string destLnk = GetUniqueDestinationPath(destFolder, Path.GetFileName(normalizedPath), false);
-                        File.Copy(normalizedPath, destLnk, false);
                     }
                     else
                     {
-                        string linkFileName = ConfigStore.SanitizeFolderName(addedName) + ".lnk";
-                        string destLnk = GetUniqueDestinationPath(destFolder, linkFileName, false);
-                        CreateWindowsShortcut(normalizedPath, destLnk);
+                        if (isFile && normalizedPath.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string destLnk = GetUniqueDestinationPath(destFolder, Path.GetFileName(normalizedPath), false);
+                            File.Copy(normalizedPath, destLnk, false);
+                        }
+                        else
+                        {
+                            string linkFileName = ConfigStore.SanitizeFolderName(addedName) + ".lnk";
+                            string destLnk = GetUniqueDestinationPath(destFolder, linkFileName, false);
+                            CreateWindowsShortcut(normalizedPath, destLnk);
+                        }
+                    }
+
+                    try
+                    {
+                        string configDir = ConfigStore.GetStateDirectory();
+                        if (!string.IsNullOrEmpty(configDir))
+                        {
+                            string markerPath = Path.Combine(configDir, ".last_added.txt");
+                            File.WriteAllText(markerPath, addedName + "|" + categoryName, new UTF8Encoding(false));
+                        }
+                    }
+                    catch
+                    {
                     }
                 }
-            }
-            catch
-            {
-                return false;
-            }
-
-            try
-            {
-                string configDir = ConfigStore.GetStateDirectory();
-                if (!string.IsNullOrEmpty(configDir))
+                catch
                 {
-                    string markerPath = Path.Combine(configDir, ".last_added.txt");
-                    File.WriteAllText(markerPath, addedName + "|" + categoryName, new UTF8Encoding(false));
+                    return false;
                 }
-            }
-            catch
-            {
+                finally
+                {
+                    if (lockAcquired)
+                    {
+                        try { transferMutex.ReleaseMutex(); } catch { }
+                    }
+                }
             }
 
             if (!string.IsNullOrWhiteSpace(reloadEventName))
@@ -386,7 +410,15 @@ namespace EdgeDock
             else
             {
                 File.Copy(src, dest, false);
-                File.Delete(src);
+                try
+                {
+                    File.Delete(src);
+                }
+                catch
+                {
+                    try { if (File.Exists(dest)) File.Delete(dest); } catch { }
+                    throw;
+                }
             }
         }
 
@@ -422,8 +454,42 @@ namespace EdgeDock
                     try { if (Directory.Exists(dest)) Directory.Delete(dest, true); } catch { }
                     throw;
                 }
+                ClearReadOnlyAttributes(src);
                 Directory.Delete(src, true);
             }
+        }
+
+        private static void ClearReadOnlyAttributes(string dirPath)
+        {
+            try
+            {
+                foreach (string file in Directory.GetFiles(dirPath))
+                {
+                    try
+                    {
+                        FileAttributes attrs = File.GetAttributes(file);
+                        if ((attrs & FileAttributes.ReadOnly) != 0)
+                        {
+                            File.SetAttributes(file, attrs & ~FileAttributes.ReadOnly);
+                        }
+                    }
+                    catch { }
+                }
+                foreach (string sub in Directory.GetDirectories(dirPath))
+                {
+                    ClearReadOnlyAttributes(sub);
+                }
+                try
+                {
+                    FileAttributes dirAttrs = File.GetAttributes(dirPath);
+                    if ((dirAttrs & FileAttributes.ReadOnly) != 0)
+                    {
+                        File.SetAttributes(dirPath, dirAttrs & ~FileAttributes.ReadOnly);
+                    }
+                }
+                catch { }
+            }
+            catch { }
         }
 
         private static void CopyDirectoryRecursive(string srcDir, string destDir)
@@ -431,20 +497,20 @@ namespace EdgeDock
             Directory.CreateDirectory(destDir);
             foreach (string file in Directory.GetFiles(srcDir))
             {
-                try
+                FileAttributes attrs = File.GetAttributes(file);
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
                 {
-                    if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) continue;
+                    throw new IOException("Cannot safely move reparse point file across volumes: " + file);
                 }
-                catch { continue; }
                 File.Copy(file, Path.Combine(destDir, Path.GetFileName(file)), false);
             }
             foreach (string sub in Directory.GetDirectories(srcDir))
             {
-                try
+                FileAttributes attrs = File.GetAttributes(sub);
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
                 {
-                    if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0) continue;
+                    throw new IOException("Cannot safely move reparse point folder across volumes: " + sub);
                 }
-                catch { continue; }
                 CopyDirectoryRecursive(sub, Path.Combine(destDir, Path.GetFileName(sub)));
             }
         }
@@ -456,22 +522,40 @@ namespace EdgeDock
             {
                 throw new InvalidOperationException("WScript.Shell not available.");
             }
-            dynamic shell = Activator.CreateInstance(shellType);
-            dynamic shortcut = shell.CreateShortcut(lnkPath);
-            shortcut.TargetPath = targetPath;
-            if (File.Exists(targetPath))
+            object shellObj = null;
+            object shortcutObj = null;
+            try
             {
-                string parent = Path.GetDirectoryName(targetPath);
-                if (!string.IsNullOrEmpty(parent))
+                shellObj = Activator.CreateInstance(shellType);
+                dynamic shell = shellObj;
+                shortcutObj = shell.CreateShortcut(lnkPath);
+                dynamic shortcut = shortcutObj;
+                shortcut.TargetPath = targetPath;
+                if (File.Exists(targetPath))
                 {
-                    shortcut.WorkingDirectory = parent;
+                    string parent = Path.GetDirectoryName(targetPath);
+                    if (!string.IsNullOrEmpty(parent))
+                    {
+                        shortcut.WorkingDirectory = parent;
+                    }
+                }
+                else if (Directory.Exists(targetPath))
+                {
+                    shortcut.WorkingDirectory = targetPath;
+                }
+                shortcut.Save();
+            }
+            finally
+            {
+                if (shortcutObj != null && Marshal.IsComObject(shortcutObj))
+                {
+                    try { Marshal.FinalReleaseComObject(shortcutObj); } catch { }
+                }
+                if (shellObj != null && Marshal.IsComObject(shellObj))
+                {
+                    try { Marshal.FinalReleaseComObject(shellObj); } catch { }
                 }
             }
-            else if (Directory.Exists(targetPath))
-            {
-                shortcut.WorkingDirectory = targetPath;
-            }
-            shortcut.Save();
         }
 
         private static string EnsureContextIcon(string exePath)
@@ -545,26 +629,36 @@ namespace EdgeDock
                         pngBytes = pngStream.ToArray();
                     }
 
-                    using (FileStream fs = new FileStream(icoPath, FileMode.Create, FileAccess.Write))
-                    using (BinaryWriter bw = new BinaryWriter(fs))
+                    string tmpIco = icoPath + ".tmp." + Guid.NewGuid().ToString("N");
+                    try
                     {
-                        // ICONDIR (6 bytes)
-                        bw.Write((ushort)0); // Reserved
-                        bw.Write((ushort)1); // Type: ICO
-                        bw.Write((ushort)1); // Image count
+                        using (FileStream fs = new FileStream(tmpIco, FileMode.Create, FileAccess.Write, FileShare.None))
+                        using (BinaryWriter bw = new BinaryWriter(fs))
+                        {
+                            // ICONDIR (6 bytes)
+                            bw.Write((ushort)0); // Reserved
+                            bw.Write((ushort)1); // Type: ICO
+                            bw.Write((ushort)1); // Image count
 
-                        // ICONDIRENTRY (16 bytes)
-                        bw.Write((byte)32);              // Width
-                        bw.Write((byte)32);              // Height
-                        bw.Write((byte)0);               // Color count
-                        bw.Write((byte)0);               // Reserved
-                        bw.Write((ushort)1);             // Planes
-                        bw.Write((ushort)32);            // Bit count
-                        bw.Write((uint)pngBytes.Length); // Payload size
-                        bw.Write((uint)22);              // Offset (6 + 16)
+                            // ICONDIRENTRY (16 bytes)
+                            bw.Write((byte)32);              // Width
+                            bw.Write((byte)32);              // Height
+                            bw.Write((byte)0);               // Color count
+                            bw.Write((byte)0);               // Reserved
+                            bw.Write((ushort)1);             // Planes
+                            bw.Write((ushort)32);            // Bit count
+                            bw.Write((uint)pngBytes.Length); // Payload size
+                            bw.Write((uint)22);              // Offset (6 + 16)
 
-                        // PNG payload
-                        bw.Write(pngBytes);
+                            // PNG payload
+                            bw.Write(pngBytes);
+                        }
+                        if (File.Exists(icoPath)) File.Replace(tmpIco, icoPath, null, true);
+                        else File.Move(tmpIco, icoPath);
+                    }
+                    finally
+                    {
+                        try { if (File.Exists(tmpIco)) File.Delete(tmpIco); } catch { }
                     }
                 }
             }

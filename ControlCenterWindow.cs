@@ -28,10 +28,10 @@ namespace EdgeDock
 
         private DockConfig _config;
         private string _selectedCategoryId;
-        private string _editingCategoryId;
         private bool _isOrbTabSelected;
         private bool _suppressToggleEvents;
-        private bool _isModalOpen;
+        private int _modalDepth;
+        private bool IsModalOpen { get { return _modalDepth > 0; } }
         private bool _pendingRefresh;
 
         // Palette constants (Gemini / Antigravity clean minimal obsidian aesthetic)
@@ -74,13 +74,6 @@ namespace EdgeDock
         // Left Column (Main Categories)
         private TextBlock _catCountLabel;
         private StackPanel _categoriesListPanel;
-        private TextBlock _catFormHeader;
-        private Border _catIconPreviewBox;
-        private string _catFormCustomIconPath;
-        private TextBox _catNameBox;
-        private TextBox _catFolderBox;
-        private Button _catSubmitBtn;
-        private Button _catCancelBtn;
 
         // Right Column (Sub-Items)
         private Border _rightCard;
@@ -90,15 +83,7 @@ namespace EdgeDock
         private Button _openFolderHeaderBtn;
         private Button _addItemHeaderBtn;
         private WrapPanel _subItemsGridPanel;
-        private StackPanel _subItemsListPanel;
-        private Border _subItemFormCard;
-        private TextBlock _subItemFormHeader;
         private Border _directActionNotice;
-        private TextBox _itemNameBox;
-        private TextBox _itemPathBox;
-        private Border _itemIconPreviewBox;
-        private Button _itemIconClearBtn;
-        private string _itemFormCustomIconPath;
 
         // Footer
         private readonly Dictionary<string, Button> _themeButtons = new Dictionary<string, Button>(StringComparer.OrdinalIgnoreCase);
@@ -176,12 +161,6 @@ namespace EdgeDock
             {
                 if (e.Key == Key.Escape)
                 {
-                    if (!string.IsNullOrEmpty(_editingCategoryId))
-                    {
-                        CancelCategoryEdit();
-                        e.Handled = true;
-                        return;
-                    }
                     if (!(Keyboard.FocusedElement is TextBox))
                     {
                         Close();
@@ -194,6 +173,11 @@ namespace EdgeDock
                 SyncFooterCheckboxes();
             };
 
+            Closed += delegate
+            {
+                _imageCache.Clear();
+            };
+
             BuildLayout();
             BuildDarkScrollBarStyle();
             RefreshFromDisk();
@@ -201,9 +185,63 @@ namespace EdgeDock
             SelectTab(false);
         }
 
+        private void BeginModal()
+        {
+            _modalDepth++;
+        }
+
+        private void EndModal()
+        {
+            if (_modalDepth > 0) _modalDepth--;
+            if (_modalDepth == 0 && _pendingRefresh)
+            {
+                RefreshFromDisk();
+            }
+        }
+
+        private MessageBoxResult ShowModalMessage(string message, string title, MessageBoxButton buttons, MessageBoxImage icon)
+        {
+            return ShowModalMessage(this, message, title, buttons, icon);
+        }
+
+        private MessageBoxResult ShowModalMessage(Window modalOwner, string message, string title, MessageBoxButton buttons, MessageBoxImage icon)
+        {
+            BeginModal();
+            try
+            {
+                Window ownerWin = modalOwner != null ? modalOwner : this;
+                return MessageBox.Show(ownerWin, message, title, buttons, icon);
+            }
+            finally
+            {
+                EndModal();
+            }
+        }
+
+        private static string NormalizeFolderForCompare(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return string.Empty;
+            try
+            {
+                return Path.GetFullPath(path.Trim()).TrimEnd('\\', '/');
+            }
+            catch
+            {
+                return path.Trim().TrimEnd('\\', '/');
+            }
+        }
+
+        private static bool IsInsideDockRoot(string folderPath)
+        {
+            string normFolder = NormalizeFolderForCompare(folderPath);
+            string normRoot = NormalizeFolderForCompare(ConfigStore.GetDockRootFolder());
+            if (string.IsNullOrEmpty(normFolder) || string.IsNullOrEmpty(normRoot)) return false;
+            return normFolder.StartsWith(normRoot + "\\", StringComparison.OrdinalIgnoreCase);
+        }
+
         public void RefreshFromDisk()
         {
-            if (_isModalOpen)
+            if (IsModalOpen)
             {
                 _pendingRefresh = true;
                 return;
@@ -221,14 +259,9 @@ namespace EdgeDock
                     _selectedCategoryId = null;
                 }
             }
-            if (string.IsNullOrEmpty(_selectedCategoryId) && _config.Categories.Count > 0)
+            if (string.IsNullOrEmpty(_selectedCategoryId) && _config.Categories.Count > 0 && _config.Categories[0] != null)
             {
                 _selectedCategoryId = _config.Categories[0].Id;
-            }
-
-            if (!string.IsNullOrEmpty(_editingCategoryId) && FindCategoryById(_editingCategoryId) == null)
-            {
-                CancelCategoryEdit();
             }
 
             UpdateThemeSwitcherVisuals();
@@ -270,8 +303,12 @@ namespace EdgeDock
             double w = Width > 0 ? Width : 860;
             double h = Height > 0 ? Height : 600;
 
+            System.Windows.Interop.RenderMode prevMode = System.Windows.Interop.RenderMode.Default;
+            bool capturedMode = false;
             try
             {
+                prevMode = RenderOptions.ProcessRenderMode;
+                capturedMode = true;
                 RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
             }
             catch
@@ -279,24 +316,34 @@ namespace EdgeDock
                 // Ignore if already initialized
             }
 
-            root.Measure(new Size(w, h));
-            root.Arrange(new Rect(0, 0, w, h));
-            root.UpdateLayout();
-
-            RenderTargetBitmap rtb = new RenderTargetBitmap((int)w, (int)h, 96, 96, PixelFormats.Pbgra32);
-            rtb.Render(root);
-
-            string dir = Path.GetDirectoryName(outPath);
-            if (!string.IsNullOrEmpty(dir))
+            try
             {
-                Directory.CreateDirectory(dir);
+                root.Measure(new Size(w, h));
+                root.Arrange(new Rect(0, 0, w, h));
+                root.UpdateLayout();
+
+                RenderTargetBitmap rtb = new RenderTargetBitmap((int)w, (int)h, 96, 96, PixelFormats.Pbgra32);
+                rtb.Render(root);
+
+                string dir = Path.GetDirectoryName(outPath);
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+
+                PngBitmapEncoder encoder = new PngBitmapEncoder();
+                encoder.Frames.Add(BitmapFrame.Create(rtb));
+                using (FileStream fs = new FileStream(outPath, FileMode.Create, FileAccess.Write))
+                {
+                    encoder.Save(fs);
+                }
             }
-
-            PngBitmapEncoder encoder = new PngBitmapEncoder();
-            encoder.Frames.Add(BitmapFrame.Create(rtb));
-            using (FileStream fs = new FileStream(outPath, FileMode.Create, FileAccess.Write))
+            finally
             {
-                encoder.Save(fs);
+                if (capturedMode)
+                {
+                    try { RenderOptions.ProcessRenderMode = prevMode; } catch { }
+                }
             }
         }
 
@@ -492,7 +539,14 @@ namespace EdgeDock
             while (current != null)
             {
                 if (current is ButtonBase) return false;
-                current = VisualTreeHelper.GetParent(current);
+                if (current is Visual || current is System.Windows.Media.Media3D.Visual3D)
+                {
+                    current = VisualTreeHelper.GetParent(current);
+                }
+                else
+                {
+                    current = LogicalTreeHelper.GetParent(current);
+                }
             }
             return true;
         }
@@ -696,7 +750,8 @@ namespace EdgeDock
             card.DragOver += OnRightCardDragOver;
             card.DragLeave += delegate
             {
-                card.BorderBrush = BrushOf(ColCardBorder);
+                card.BorderThickness = new Thickness(0);
+                card.BorderBrush = Brushes.Transparent;
             };
             card.Drop += OnRightCardDrop;
 
@@ -774,7 +829,18 @@ namespace EdgeDock
                 if (sel != null)
                 {
                     string dir = ConfigStore.GetCategoryFolder(sel);
-                    try { System.Diagnostics.Process.Start("explorer.exe", "\"" + dir + "\""); } catch { }
+                    if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+                    {
+                        try
+                        {
+                            using (System.Diagnostics.Process p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                            {
+                                FileName = dir,
+                                UseShellExecute = true
+                            })) { }
+                        }
+                        catch { }
+                    }
                 }
             };
             headerActions.Children.Add(_openFolderHeaderBtn);
@@ -825,14 +891,6 @@ namespace EdgeDock
                 HorizontalAlignment = HorizontalAlignment.Left
             };
             contentHost.Children.Add(_subItemsGridPanel);
-
-            _subItemsListPanel = new StackPanel { Visibility = Visibility.Collapsed };
-            _subItemFormCard = new Border { Visibility = Visibility.Collapsed };
-            _subItemFormHeader = new TextBlock();
-            _catNameBox = new TextBox();
-            _catFolderBox = new TextBox();
-            _itemNameBox = new TextBox();
-            _itemPathBox = new TextBox();
 
             sv.Content = contentHost;
             Grid.SetRow(sv, 1);
@@ -966,7 +1024,7 @@ namespace EdgeDock
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, "Could not save theme:\n" + ex.Message, _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
+                ShowModalMessage("Could not save theme:\n" + ex.Message, _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             finally
             {
@@ -1095,12 +1153,12 @@ namespace EdgeDock
                 bool ok = _setStartupEnabled(enabled);
                 if (!ok)
                 {
-                    MessageBox.Show(this, "Could not update Windows startup setting.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
+                    ShowModalMessage("Could not update Windows startup setting.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
                 }
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, "Could not update Windows startup setting:\n" + ex.Message, _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
+                ShowModalMessage("Could not update Windows startup setting:\n" + ex.Message, _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             finally
             {
@@ -1117,7 +1175,7 @@ namespace EdgeDock
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, "Could not update Explorer context menu:\n" + ex.Message, _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
+                ShowModalMessage("Could not update Explorer context menu:\n" + ex.Message, _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             finally
             {
@@ -1141,6 +1199,7 @@ namespace EdgeDock
 
             foreach (DockCategory category in cats)
             {
+                if (category == null) continue;
                 DockCategory cat = category;
                 bool isSelected = string.Equals(cat.Id, _selectedCategoryId, StringComparison.OrdinalIgnoreCase);
 
@@ -1304,6 +1363,7 @@ namespace EdgeDock
 
             foreach (DockItem dockItem in items)
             {
+                if (dockItem == null) continue;
                 DockItem item = dockItem;
                 Border tile = new Border
                 {
@@ -1386,7 +1446,7 @@ namespace EdgeDock
                     string err;
                     if (!LaunchGuard.TryLaunch(item.Path, out err) && !string.IsNullOrEmpty(err))
                     {
-                        MessageBox.Show(this, "Could not open:\n" + item.Path + "\n\n" + err, _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
+                        ShowModalMessage("Could not open:\n" + item.Path + "\n\n" + err, _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
                     }
                 };
 
@@ -1397,12 +1457,13 @@ namespace EdgeDock
         private void RemoveItemFromCategory(DockCategory cat, DockItem item)
         {
             if (cat == null || item == null) return;
+            string catId = cat.Id;
             bool removedFromList = false;
             if (cat.Items != null)
             {
                 for (int i = cat.Items.Count - 1; i >= 0; i--)
                 {
-                    if (string.Equals(cat.Items[i].Path, item.Path, StringComparison.OrdinalIgnoreCase))
+                    if (cat.Items[i] != null && string.Equals(cat.Items[i].Path, item.Path, StringComparison.OrdinalIgnoreCase))
                     {
                         cat.Items.RemoveAt(i);
                         removedFromList = true;
@@ -1410,9 +1471,31 @@ namespace EdgeDock
                 }
             }
 
-            if (!removedFromList && !string.IsNullOrWhiteSpace(item.Path) &&
-                !string.IsNullOrWhiteSpace(cat.FolderPath))
+            if (removedFromList)
             {
+                SaveConfig();
+                if (_pendingRefresh) RefreshFromDisk();
+                else
+                {
+                    RebuildCategoriesList();
+                    RebuildRightColumn();
+                }
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(item.Path) && !string.IsNullOrWhiteSpace(cat.FolderPath))
+            {
+                if (!IsInsideDockRoot(cat.FolderPath))
+                {
+                    ShowModalMessage(
+                        "'" + cat.Name + "' is linked to an external folder:\n" + cat.FolderPath +
+                        "\n\nTo avoid deleting your original files, manage items in that folder using File Explorer.",
+                        _appTitle,
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Information);
+                    return;
+                }
+
                 string fullItem;
                 string fullFolder;
                 try
@@ -1430,35 +1513,43 @@ namespace EdgeDock
                     !string.IsNullOrEmpty(fullFolder) &&
                     fullItem.StartsWith(fullFolder, StringComparison.OrdinalIgnoreCase))
                 {
-                    _isModalOpen = true;
-                    MessageBoxResult res;
+                    BeginModal();
                     try
                     {
-                        res = MessageBox.Show(
-                            this,
+                        MessageBoxResult res = ShowModalMessage(
                             "Move '" + item.Name + "' from " + cat.Name + " folder to the Recycle Bin?",
                             _appTitle,
                             MessageBoxButton.YesNo,
                             MessageBoxImage.Question);
+                        if (res != MessageBoxResult.Yes) return;
+
+                        try
+                        {
+                            if (File.Exists(fullItem) || Directory.Exists(fullItem))
+                            {
+                                MoveToRecycleBin(fullItem);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            ShowModalMessage("Could not remove:\n" + ex.Message, _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
+                            return;
+                        }
+
+                        if (_pendingRefresh)
+                        {
+                            _config = ConfigStore.LoadOrCreate();
+                            _pendingRefresh = false;
+                        }
+                        SaveConfig();
                     }
                     finally
                     {
-                        _isModalOpen = false;
+                        EndModal();
                     }
-                    if (res != MessageBoxResult.Yes) return;
-
-                    try
-                    {
-                        if (File.Exists(fullItem) || Directory.Exists(fullItem))
-                        {
-                            MoveToRecycleBin(fullItem);
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        MessageBox.Show(this, "Could not remove:\n" + ex.Message, _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
-                        return;
-                    }
+                    RebuildCategoriesList();
+                    RebuildRightColumn();
+                    return;
                 }
             }
 
@@ -1474,7 +1565,7 @@ namespace EdgeDock
         private void OpenCategoryModal(DockCategory existing)
         {
             string existingId = existing != null ? existing.Id : null;
-            _isModalOpen = true;
+            BeginModal();
             try
             {
                 Window modal = new Window
@@ -1501,6 +1592,8 @@ namespace EdgeDock
                 };
 
                 string customIcon = existing != null ? existing.CustomIconPath : null;
+                string pendingSourceIconPath = null;
+                bool iconCleared = false;
                 Border root = new Border
                 {
                     BorderBrush = BrushOf(ColCardBorder),
@@ -1534,7 +1627,7 @@ namespace EdgeDock
                     {
                         Id = existing != null ? existing.Id : "",
                         Name = existing != null ? existing.Name : "",
-                        CustomIconPath = customIcon,
+                        CustomIconPath = !string.IsNullOrEmpty(pendingSourceIconPath) ? pendingSourceIconPath : (iconCleared ? null : customIcon),
                         FolderPath = existing != null ? existing.FolderPath : null
                     };
                     preview.Child = BuildCategoryIconVisual(temp, 28);
@@ -1553,20 +1646,23 @@ namespace EdgeDock
                         Title = "Choose Category Icon",
                         Filter = "Images & Icons (*.png;*.jpg;*.jpeg;*.bmp;*.ico)|*.png;*.jpg;*.jpeg;*.bmp;*.ico"
                     };
-                    if (dlg.ShowDialog(modal) == true)
+                    if (dlg.ShowDialog(modal) == true && !string.IsNullOrWhiteSpace(dlg.FileName))
                     {
-                        string rel = CopyIconToIconsFolder(dlg.FileName, !string.IsNullOrWhiteSpace(nameBox.Text) ? nameBox.Text : "cat");
-                        if (!string.IsNullOrEmpty(rel))
-                        {
-                            customIcon = rel;
-                            refreshPreview();
-                        }
+                        pendingSourceIconPath = dlg.FileName;
+                        iconCleared = false;
+                        refreshPreview();
                     }
                 };
                 iconRow.Children.Add(chooseIcon);
 
                 Button clearIcon = CreateButton("Clear", false, 30, new Thickness(10, 0, 10, 0));
-                clearIcon.Click += delegate { customIcon = null; refreshPreview(); };
+                clearIcon.Click += delegate
+                {
+                    customIcon = null;
+                    pendingSourceIconPath = null;
+                    iconCleared = true;
+                    refreshPreview();
+                };
                 iconRow.Children.Add(clearIcon);
                 sp.Children.Add(iconRow);
 
@@ -1592,14 +1688,20 @@ namespace EdgeDock
                     string nm = (nameBox.Text ?? "").Trim();
                     if (string.IsNullOrEmpty(nm))
                     {
-                        MessageBox.Show(modal, "Please enter a category name.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Information);
+                        ShowModalMessage(modal, "Please enter a category name.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Information);
                         return;
+                    }
+
+                    if (_pendingRefresh)
+                    {
+                        _config = ConfigStore.LoadOrCreate();
+                        _pendingRefresh = false;
                     }
 
                     DockCategory current = string.IsNullOrEmpty(existingId) ? null : FindCategoryById(existingId);
                     if (!string.IsNullOrEmpty(existingId) && current == null)
                     {
-                        MessageBox.Show(modal, "This category no longer exists.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
+                        ShowModalMessage(modal, "This category no longer exists.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
                         modal.Close();
                         return;
                     }
@@ -1611,16 +1713,26 @@ namespace EdgeDock
                             if (other == null || other == current) continue;
                             if (string.Equals(other.Name, nm, StringComparison.OrdinalIgnoreCase))
                             {
-                                MessageBox.Show(modal, "A category named '" + nm + "' already exists.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Information);
+                                ShowModalMessage(modal, "A category named '" + nm + "' already exists.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Information);
                                 return;
                             }
+                        }
+                    }
+
+                    string finalCustomIcon = iconCleared ? null : customIcon;
+                    if (!string.IsNullOrEmpty(pendingSourceIconPath))
+                    {
+                        string copied = CopyIconToIconsFolder(pendingSourceIconPath, nm + "-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                        if (!string.IsNullOrEmpty(copied))
+                        {
+                            finalCustomIcon = copied;
                         }
                     }
 
                     if (current != null && !string.IsNullOrWhiteSpace(current.DirectActionPath))
                     {
                         current.Name = nm;
-                        current.CustomIconPath = customIcon;
+                        current.CustomIconPath = finalCustomIcon;
                         SaveConfig();
                         RebuildCategoriesList();
                         RebuildRightColumn();
@@ -1631,49 +1743,69 @@ namespace EdgeDock
                     string fld = Path.Combine(ConfigStore.GetDockRootFolder(), ConfigStore.SanitizeFolderName(nm));
                     if (current != null)
                     {
-                        if (!string.IsNullOrWhiteSpace(current.FolderPath) &&
-                            Directory.Exists(current.FolderPath) &&
-                            !string.Equals(current.FolderPath, fld, StringComparison.OrdinalIgnoreCase))
+                        if (!string.IsNullOrWhiteSpace(current.FolderPath) && !IsInsideDockRoot(current.FolderPath))
                         {
-                            if (Directory.Exists(fld))
-                            {
-                                MessageBox.Show(modal, "A folder for '" + nm + "' already exists in Dockly_Desktop.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Information);
-                                return;
-                            }
-                            try { Directory.Move(current.FolderPath, fld); }
-                            catch { fld = current.FolderPath; }
+                            fld = current.FolderPath;
                         }
-                        if (!Directory.Exists(fld))
+                        else
                         {
-                            try { Directory.CreateDirectory(fld); } catch { }
+                            string normCurrent = NormalizeFolderForCompare(current.FolderPath);
+                            string normTarget = NormalizeFolderForCompare(fld);
+                            if (!string.IsNullOrEmpty(normCurrent) &&
+                                Directory.Exists(current.FolderPath) &&
+                                !string.Equals(normCurrent, normTarget, StringComparison.OrdinalIgnoreCase))
+                            {
+                                if (Directory.Exists(fld))
+                                {
+                                    ShowModalMessage(modal, "A folder for '" + nm + "' already exists in Dockly_Desktop.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Information);
+                                    return;
+                                }
+                                try { Directory.Move(current.FolderPath, fld); }
+                                catch { fld = current.FolderPath; }
+                            }
+                            if (!Directory.Exists(fld))
+                            {
+                                try { Directory.CreateDirectory(fld); }
+                                catch (Exception dirEx)
+                                {
+                                    ShowModalMessage(modal, "Could not create category folder:\n" + dirEx.Message, _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
+                                    return;
+                                }
+                            }
                         }
                         current.Name = nm;
-                        current.CustomIconPath = customIcon;
+                        current.CustomIconPath = finalCustomIcon;
                         current.FolderPath = fld;
                     }
                     else
                     {
                         if (Directory.Exists(fld))
                         {
-                            MessageBox.Show(modal, "A folder for '" + nm + "' already exists in Dockly_Desktop.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Information);
+                            ShowModalMessage(modal, "A folder for '" + nm + "' already exists in Dockly_Desktop.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Information);
                             return;
                         }
-                        try { Directory.CreateDirectory(fld); } catch { }
+                        try { Directory.CreateDirectory(fld); }
+                        catch (Exception dirEx)
+                        {
+                            ShowModalMessage(modal, "Could not create category folder:\n" + dirEx.Message, _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
+                            return;
+                        }
                         DockCategory created = new DockCategory
                         {
                             Id = GenerateUniqueCategoryId(nm),
                             Name = nm,
                             Glyph = "\uE8B7",
                             AccentHex = "#4E8DF5",
-                            CustomIconPath = customIcon,
+                            CustomIconPath = finalCustomIcon,
                             FolderPath = fld
                         };
+                        if (_config == null) _config = new DockConfig();
                         if (_config.Categories == null) _config.Categories = new List<DockCategory>();
                         _config.Categories.Add(created);
                         _selectedCategoryId = created.Id;
                     }
 
-                    string resolvedIcon = ResolvePath(customIcon);
+                    string resolvedIcon = ResolvePath(finalCustomIcon);
                     if (!string.IsNullOrWhiteSpace(resolvedIcon) && File.Exists(resolvedIcon))
                     {
                         IconExtractor.ApplyFolderCustomIcon(fld, resolvedIcon);
@@ -1694,8 +1826,7 @@ namespace EdgeDock
             }
             finally
             {
-                _isModalOpen = false;
-                if (_pendingRefresh) RefreshFromDisk();
+                EndModal();
             }
         }
 
@@ -1703,7 +1834,8 @@ namespace EdgeDock
         {
             if (targetCat == null) return;
             string targetId = targetCat.Id;
-            _isModalOpen = true;
+            bool shouldRefresh = false;
+            BeginModal();
             try
             {
                 AddItemDialog dlg = new AddItemDialog(targetCat.Name);
@@ -1711,6 +1843,12 @@ namespace EdgeDock
                 dlg.WindowStartupLocation = WindowStartupLocation.CenterOwner;
                 if (dlg.ShowDialog() == true && dlg.ResultItem != null && !string.IsNullOrWhiteSpace(dlg.ResultItem.Path))
                 {
+                    if (_pendingRefresh)
+                    {
+                        _config = ConfigStore.LoadOrCreate();
+                        _pendingRefresh = false;
+                    }
+
                     DockCategory currentCat = FindCategoryById(targetId);
                     if (currentCat == null) return;
 
@@ -1725,23 +1863,32 @@ namespace EdgeDock
                         bool ok = ContextMenuRegistrar.HandleShortcutToCategoryCommand(currentCat.Id, path, "", out dummy1, out dummy2);
                         if (!ok)
                         {
-                            MessageBox.Show(this, "Could not create shortcut in category folder.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
+                            ShowModalMessage("Could not create shortcut in category folder.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
                         }
                         else if (_onConfigSaved != null)
                         {
                             _onConfigSaved();
                         }
+                        shouldRefresh = true;
                     }
                     else
                     {
-                        if (currentCat.Items == null) currentCat.Items = new List<DockItem>();
-                        currentCat.Items.Add(new DockItem
+                        if (ContainsItemPath(currentCat, path))
                         {
-                            Name = name,
-                            Path = path,
-                            CustomIconPath = dlg.ResultItem.CustomIconPath
-                        });
-                        SaveConfig();
+                            ShowModalMessage("This URL or item is already in '" + currentCat.Name + "'.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Information);
+                        }
+                        else
+                        {
+                            if (currentCat.Items == null) currentCat.Items = new List<DockItem>();
+                            currentCat.Items.Add(new DockItem
+                            {
+                                Name = name,
+                                Path = path,
+                                CustomIconPath = dlg.ResultItem.CustomIconPath
+                            });
+                            SaveConfig();
+                            shouldRefresh = true;
+                        }
                     }
 
                     _selectedCategoryId = currentCat.Id;
@@ -1749,302 +1896,87 @@ namespace EdgeDock
             }
             finally
             {
-                _isModalOpen = false;
+                EndModal();
             }
-            RefreshFromDisk();
-        }
-
-        private void PickCategoryIcon()
-        {
-            Microsoft.Win32.OpenFileDialog dlg = new Microsoft.Win32.OpenFileDialog
-            {
-                Title = "Choose Category Icon",
-                Filter = "Icon & Image Files (*.png;*.jpg;*.jpeg;*.ico)|*.png;*.jpg;*.jpeg;*.ico|All Files (*.*)|*.*"
-            };
-            if (dlg.ShowDialog() == true)
-            {
-                string slugSeed = !string.IsNullOrWhiteSpace(_catNameBox.Text)
-                    ? _catNameBox.Text
-                    : (!string.IsNullOrEmpty(_editingCategoryId) ? _editingCategoryId : "cat-" + Guid.NewGuid().ToString("N").Substring(0, 6));
-                string rel = CopyIconToIconsFolder(dlg.FileName, slugSeed);
-                if (!string.IsNullOrWhiteSpace(rel))
-                {
-                    _catFormCustomIconPath = rel;
-                    UpdateCategoryIconPreviewBox();
-                }
-            }
-        }
-
-        private void BrowseCategoryFolder()
-        {
-            using (System.Windows.Forms.FolderBrowserDialog fbd = new System.Windows.Forms.FolderBrowserDialog())
-            {
-                fbd.Description = "Select folder to link to this category";
-                if (!string.IsNullOrWhiteSpace(_catFolderBox.Text) && Directory.Exists(_catFolderBox.Text))
-                {
-                    fbd.SelectedPath = _catFolderBox.Text;
-                }
-                if (fbd.ShowDialog() == System.Windows.Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(fbd.SelectedPath))
-                {
-                    _catFolderBox.Text = fbd.SelectedPath;
-                    if (string.IsNullOrWhiteSpace(_catNameBox.Text))
-                    {
-                        _catNameBox.Text = new DirectoryInfo(fbd.SelectedPath).Name;
-                    }
-                }
-            }
-        }
-
-        private void BeginEditCategory(DockCategory cat)
-        {
-            if (cat == null) return;
-            _editingCategoryId = cat.Id;
-            _catFormHeader.Text = "Edit Category";
-            _catSubmitBtn.Content = "Save Changes";
-            _catCancelBtn.Visibility = Visibility.Visible;
-            _catNameBox.Text = cat.Name ?? "";
-            _catFolderBox.Text = cat.FolderPath ?? "";
-            _catFormCustomIconPath = cat.CustomIconPath;
-            UpdateCategoryIconPreviewBox();
-            _catNameBox.Focus();
-        }
-
-        private void CancelCategoryEdit()
-        {
-            _editingCategoryId = null;
-            if (_catFormHeader != null) _catFormHeader.Text = "Add Main Category";
-            if (_catSubmitBtn != null) _catSubmitBtn.Content = "Add Category";
-            if (_catCancelBtn != null) _catCancelBtn.Visibility = Visibility.Collapsed;
-            if (_catNameBox != null) _catNameBox.Text = "";
-            if (_catFolderBox != null) _catFolderBox.Text = "";
-            _catFormCustomIconPath = null;
-            UpdateCategoryIconPreviewBox();
-        }
-
-        private void SubmitCategoryForm()
-        {
-            string name = (_catNameBox.Text ?? "").Trim();
-            if (string.IsNullOrWhiteSpace(name))
-            {
-                MessageBox.Show("Please enter a category name.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Information);
-                _catNameBox.Focus();
-                return;
-            }
-
-            string folder = (_catFolderBox.Text ?? "").Trim().Trim('"');
-            if (string.IsNullOrWhiteSpace(folder)) folder = null;
-
-            if (!string.IsNullOrEmpty(_editingCategoryId))
-            {
-                DockCategory existing = FindCategoryById(_editingCategoryId);
-                if (existing != null)
-                {
-                    existing.Name = name;
-                    existing.FolderPath = folder;
-                    existing.CustomIconPath = _catFormCustomIconPath;
-                    SaveConfig();
-                    _selectedCategoryId = existing.Id;
-                }
-                CancelCategoryEdit();
-            }
-            else
-            {
-                string id = GenerateUniqueCategoryId(name);
-                DockCategory cat = new DockCategory
-                {
-                    Id = id,
-                    Name = name,
-                    Glyph = "\uE8F1",
-                    AccentHex = "#3B82F6",
-                    CustomIconPath = _catFormCustomIconPath,
-                    FolderPath = folder
-                };
-                _config.Categories.Add(cat);
-                SaveConfig();
-                _selectedCategoryId = cat.Id;
-
-                _catNameBox.Text = "";
-                _catFolderBox.Text = "";
-                _catFormCustomIconPath = null;
-                UpdateCategoryIconPreviewBox();
-            }
-
-            RebuildCategoriesList();
-            RebuildRightColumn();
+            if (shouldRefresh) RefreshFromDisk();
         }
 
         private void DeleteCategory(DockCategory cat)
         {
             if (cat == null) return;
             string catId = cat.Id;
-            _isModalOpen = true;
-            MessageBoxResult res;
+            BeginModal();
             try
             {
-                res = MessageBox.Show(
-                    this,
+                MessageBoxResult res = ShowModalMessage(
                     "Delete category '" + cat.Name + "'?",
                     _appTitle,
                     MessageBoxButton.YesNo,
                     MessageBoxImage.Question);
-            }
-            finally
-            {
-                _isModalOpen = false;
-            }
-            if (res != MessageBoxResult.Yes) return;
+                if (res != MessageBoxResult.Yes) return;
 
-            DockCategory current = FindCategoryById(catId);
-            if (current == null)
-            {
-                if (_pendingRefresh) RefreshFromDisk();
-                return;
-            }
-
-            if (!string.IsNullOrWhiteSpace(current.FolderPath) && Directory.Exists(current.FolderPath))
-            {
-                try
+                if (_pendingRefresh)
                 {
-                    string dockRoot = Path.GetFullPath(ConfigStore.GetDockRootFolder()).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
-                    string fullCatFolder = Path.GetFullPath(current.FolderPath).TrimEnd('\\', '/');
-                    if (fullCatFolder.StartsWith(dockRoot, StringComparison.OrdinalIgnoreCase))
+                    _config = ConfigStore.LoadOrCreate();
+                    _pendingRefresh = false;
+                }
+
+                DockCategory current = FindCategoryById(catId);
+                if (current == null) return;
+
+                if (!string.IsNullOrWhiteSpace(current.FolderPath) && Directory.Exists(current.FolderPath))
+                {
+                    try
                     {
-                        _isModalOpen = true;
-                        MessageBoxResult delFolderRes;
-                        try
+                        if (IsInsideDockRoot(current.FolderPath))
                         {
-                            delFolderRes = MessageBox.Show(
-                                this,
+                            string fullCatFolder = NormalizeFolderForCompare(current.FolderPath);
+                            MessageBoxResult delFolderRes = ShowModalMessage(
                                 "Also move the Dockly_Desktop folder '" + Path.GetFileName(fullCatFolder) + "' to the Recycle Bin?\n\n(If kept, Dockly will re-sync it on next refresh.)",
                                 _appTitle,
                                 MessageBoxButton.YesNo,
                                 MessageBoxImage.Question);
-                        }
-                        finally
-                        {
-                            _isModalOpen = false;
-                        }
-                        if (delFolderRes == MessageBoxResult.Yes)
-                        {
-                            MoveToRecycleBin(fullCatFolder);
+                            if (delFolderRes == MessageBoxResult.Yes)
+                            {
+                                MoveToRecycleBin(fullCatFolder);
+                            }
                         }
                     }
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show(this, "Could not move category folder to Recycle Bin:\n" + ex.Message, _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
-                }
-            }
-
-            _config.Categories.Remove(current);
-            if (string.Equals(_editingCategoryId, current.Id, StringComparison.OrdinalIgnoreCase))
-            {
-                CancelCategoryEdit();
-            }
-            if (string.Equals(_selectedCategoryId, current.Id, StringComparison.OrdinalIgnoreCase))
-            {
-                _selectedCategoryId = _config.Categories.Count > 0 ? _config.Categories[0].Id : null;
-            }
-
-            SaveConfig();
-            RefreshFromDisk();
-        }
-
-        private void BrowseSubItemFile()
-        {
-            using (System.Windows.Forms.OpenFileDialog ofd = new System.Windows.Forms.OpenFileDialog())
-            {
-                ofd.Title = "Select Application, Shortcut, or File";
-                ofd.DereferenceLinks = false;
-                ofd.Filter = "All Files (*.*)|*.*|Shortcuts (*.lnk)|*.lnk|Programs (*.exe;*.bat)|*.exe;*.bat";
-                if (ofd.ShowDialog() == System.Windows.Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(ofd.FileName))
-                {
-                    _itemPathBox.Text = ofd.FileName;
-                    if (string.IsNullOrWhiteSpace(_itemNameBox.Text))
+                    catch (Exception ex)
                     {
-                        _itemNameBox.Text = ConfigStore.CleanDisplayName(ofd.FileName);
+                        ShowModalMessage("Could not move category folder to Recycle Bin:\n" + ex.Message, _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
                     }
                 }
-            }
-        }
 
-        private void BrowseSubItemFolder()
-        {
-            using (System.Windows.Forms.FolderBrowserDialog fbd = new System.Windows.Forms.FolderBrowserDialog())
-            {
-                fbd.Description = "Select folder to add";
-                if (fbd.ShowDialog() == System.Windows.Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(fbd.SelectedPath))
+                if (_pendingRefresh)
                 {
-                    _itemPathBox.Text = fbd.SelectedPath;
-                    if (string.IsNullOrWhiteSpace(_itemNameBox.Text))
+                    _config = ConfigStore.LoadOrCreate();
+                    _pendingRefresh = false;
+                    current = FindCategoryById(catId);
+                    if (current == null) return;
+                }
+
+                if (_config != null && _config.Categories != null)
+                {
+                    _config.Categories.Remove(current);
+                    if (string.Equals(_selectedCategoryId, current.Id, StringComparison.OrdinalIgnoreCase))
                     {
-                        _itemNameBox.Text = ConfigStore.CleanDisplayName(fbd.SelectedPath);
+                        DockCategory firstValid = null;
+                        for (int k = 0; k < _config.Categories.Count; k++)
+                        {
+                            if (_config.Categories[k] != null) { firstValid = _config.Categories[k]; break; }
+                        }
+                        _selectedCategoryId = firstValid != null ? firstValid.Id : null;
                     }
                 }
+
+                SaveConfig();
+                _pendingRefresh = true;
             }
-        }
-
-        private void PickSubItemIcon()
-        {
-            Microsoft.Win32.OpenFileDialog dlg = new Microsoft.Win32.OpenFileDialog
+            finally
             {
-                Title = "Choose Sub-Item Custom Icon",
-                Filter = "Icon & Image Files (*.png;*.jpg;*.jpeg;*.ico)|*.png;*.jpg;*.jpeg;*.ico|All Files (*.*)|*.*"
-            };
-            if (dlg.ShowDialog() == true)
-            {
-                string slugSeed = !string.IsNullOrWhiteSpace(_itemNameBox.Text)
-                    ? "item-" + _itemNameBox.Text
-                    : "item-" + Guid.NewGuid().ToString("N").Substring(0, 6);
-                string rel = CopyIconToIconsFolder(dlg.FileName, slugSeed);
-                if (!string.IsNullOrWhiteSpace(rel))
-                {
-                    _itemFormCustomIconPath = rel;
-                    UpdateSubItemIconPreviewBox();
-                }
+                EndModal();
             }
-        }
-
-        private void SubmitSubItemForm()
-        {
-            DockCategory selectedCat = FindCategoryById(_selectedCategoryId);
-            if (selectedCat == null || !string.IsNullOrWhiteSpace(selectedCat.DirectActionPath)) return;
-
-            string path = (_itemPathBox.Text ?? "").Trim().Trim('"');
-            if (string.IsNullOrWhiteSpace(path))
-            {
-                MessageBox.Show("Please enter or browse a file, folder, or URL path.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Information);
-                _itemPathBox.Focus();
-                return;
-            }
-
-            if (ContainsItemPath(selectedCat, path))
-            {
-                MessageBox.Show("This path is already in '" + selectedCat.Name + "'.", _appTitle, MessageBoxButton.OK, MessageBoxImage.Information);
-                return;
-            }
-
-            string name = (_itemNameBox.Text ?? "").Trim();
-            if (string.IsNullOrWhiteSpace(name))
-            {
-                name = DeriveNameFromPath(path);
-            }
-
-            selectedCat.Items.Add(new DockItem
-            {
-                Name = name,
-                Path = path,
-                CustomIconPath = _itemFormCustomIconPath
-            });
-            SaveConfig();
-
-            _itemNameBox.Text = "";
-            _itemPathBox.Text = "";
-            _itemFormCustomIconPath = null;
-            UpdateSubItemIconPreviewBox();
-
-            RebuildCategoriesList();
-            RebuildRightColumn();
         }
 
         private void OnRightCardDragOver(object sender, DragEventArgs e)
@@ -2056,7 +1988,11 @@ namespace EdgeDock
                 e.Data.GetDataPresent(DataFormats.FileDrop))
             {
                 e.Effects = DragDropEffects.Copy;
-                if (_rightCard != null) _rightCard.BorderBrush = BrushOf(ColAccent);
+                if (_rightCard != null)
+                {
+                    _rightCard.BorderThickness = new Thickness(1.5);
+                    _rightCard.BorderBrush = BrushOf(ColAccent);
+                }
             }
             else
             {
@@ -2067,7 +2003,11 @@ namespace EdgeDock
 
         private void OnRightCardDrop(object sender, DragEventArgs e)
         {
-            if (_rightCard != null) _rightCard.BorderBrush = BrushOf(ColCardBorder);
+            if (_rightCard != null)
+            {
+                _rightCard.BorderThickness = new Thickness(0);
+                _rightCard.BorderBrush = Brushes.Transparent;
+            }
 
             DockCategory selectedCat = FindCategoryById(_selectedCategoryId);
             if (selectedCat == null || !string.IsNullOrWhiteSpace(selectedCat.DirectActionPath)) return;
@@ -2076,89 +2016,46 @@ namespace EdgeDock
             string[] dropped = e.Data.GetData(DataFormats.FileDrop) as string[];
             if (dropped == null || dropped.Length == 0) return;
 
-            bool changed = false;
+            if (selectedCat.Items == null) selectedCat.Items = new List<DockItem>();
+            bool listChanged = false;
+            bool diskChanged = false;
             foreach (string rawPath in dropped)
             {
                 if (string.IsNullOrWhiteSpace(rawPath)) continue;
                 string p = rawPath.Trim();
-                if (ContainsItemPath(selectedCat, p)) continue;
+                if (IconExtractor.IsUncPath(p)) continue;
 
-                selectedCat.Items.Add(new DockItem
+                if (File.Exists(p) || Directory.Exists(p))
                 {
-                    Name = DeriveNameFromPath(p),
-                    Path = p
-                });
-                changed = true;
+                    string addedName, catName;
+                    if (ContextMenuRegistrar.HandleShortcutToCategoryCommand(selectedCat.Id, p, "", out addedName, out catName))
+                    {
+                        diskChanged = true;
+                    }
+                }
+                else
+                {
+                    if (ContainsItemPath(selectedCat, p)) continue;
+                    selectedCat.Items.Add(new DockItem
+                    {
+                        Name = DeriveNameFromPath(p),
+                        Path = p
+                    });
+                    listChanged = true;
+                }
             }
 
-            if (changed)
+            if (listChanged)
             {
                 SaveConfig();
                 RebuildCategoriesList();
                 RebuildRightColumn();
             }
-        }
-
-        private void UpdateCategoryIconPreviewBox()
-        {
-            if (_catIconPreviewBox == null) return;
-            string resolved = ResolvePath(_catFormCustomIconPath);
-            if (!string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved))
+            else if (diskChanged)
             {
-                BitmapSource bmp = LoadBitmap(resolved);
-                if (bmp != null)
-                {
-                    _catIconPreviewBox.Child = new Image
-                    {
-                        Source = bmp,
-                        Width = 30,
-                        Height = 30,
-                        Stretch = Stretch.Uniform,
-                        HorizontalAlignment = HorizontalAlignment.Center,
-                        VerticalAlignment = VerticalAlignment.Center
-                    };
-                    return;
-                }
+                if (_onConfigSaved != null) _onConfigSaved();
+                RefreshFromDisk();
             }
-
-            _catIconPreviewBox.Child = new TextBlock
-            {
-                Text = "\uE8F1",
-                FontFamily = IconFont,
-                FontSize = 18,
-                Foreground = BrushOf(ColTextMuted),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-        }
-
-        private void UpdateSubItemIconPreviewBox()
-        {
-            if (_itemIconPreviewBox == null || _itemIconClearBtn == null) return;
-            string resolved = ResolvePath(_itemFormCustomIconPath);
-            if (!string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved))
-            {
-                BitmapSource bmp = LoadBitmap(resolved);
-                if (bmp != null)
-                {
-                    _itemIconPreviewBox.Child = new Image
-                    {
-                        Source = bmp,
-                        Width = 18,
-                        Height = 18,
-                        Stretch = Stretch.Uniform,
-                        HorizontalAlignment = HorizontalAlignment.Center,
-                        VerticalAlignment = VerticalAlignment.Center
-                    };
-                    _itemIconPreviewBox.Visibility = Visibility.Visible;
-                    _itemIconClearBtn.Visibility = Visibility.Visible;
-                    return;
-                }
-            }
-
-            _itemIconPreviewBox.Child = null;
-            _itemIconPreviewBox.Visibility = Visibility.Collapsed;
-            _itemIconClearBtn.Visibility = Visibility.Collapsed;
         }
 
         private UIElement BuildCategoryIconVisual(DockCategory cat, double size)
@@ -2263,18 +2160,28 @@ namespace EdgeDock
                 return custom;
             }
 
-            string appDir = GetAppDir();
-            string iconsDir = Path.Combine(appDir, "icons");
-            if (!Directory.Exists(iconsDir)) return null;
-
-            string[] candidates = new string[]
+            string[] baseDirs = new string[]
             {
-                Path.Combine(iconsDir, (cat.Id ?? "") + ".png"),
-                Path.Combine(iconsDir, MakeSafeSlug(cat.Name) + ".png")
+                GetAppDir(),
+                AppDomain.CurrentDomain.BaseDirectory
             };
-            foreach (string c in candidates)
+            string slug = MakeSafeSlug(cat.Name);
+            for (int d = 0; d < baseDirs.Length; d++)
             {
-                if (!string.IsNullOrWhiteSpace(c) && File.Exists(c)) return c;
+                string baseDir = baseDirs[d];
+                if (string.IsNullOrEmpty(baseDir)) continue;
+                string iconsDir = Path.Combine(baseDir, "icons");
+                if (!Directory.Exists(iconsDir)) continue;
+
+                string[] candidates = new string[]
+                {
+                    Path.Combine(iconsDir, (cat.Id ?? "") + ".png"),
+                    Path.Combine(iconsDir, slug + ".png")
+                };
+                foreach (string c in candidates)
+                {
+                    if (!string.IsNullOrWhiteSpace(c) && File.Exists(c)) return c;
+                }
             }
             return null;
         }
@@ -2304,6 +2211,7 @@ namespace EdgeDock
                     BitmapImage bi = new BitmapImage();
                     bi.BeginInit();
                     bi.CacheOption = BitmapCacheOption.OnLoad;
+                    bi.DecodePixelWidth = 64;
                     bi.StreamSource = fs;
                     bi.EndInit();
                     bi.Freeze();
@@ -2347,22 +2255,28 @@ namespace EdgeDock
             }
             catch
             {
-                return sourcePath;
+                return null;
             }
         }
 
         private static string GetAppDir()
         {
-            string dir = Path.GetDirectoryName(typeof(ControlCenterWindow).Assembly.Location);
-            if (string.IsNullOrEmpty(dir)) dir = AppDomain.CurrentDomain.BaseDirectory;
-            return dir;
+            return ConfigStore.GetStateDirectory();
         }
 
         private static string ResolvePath(string p)
         {
             if (string.IsNullOrWhiteSpace(p)) return null;
             if (Path.IsPathRooted(p)) return p;
-            return Path.Combine(GetAppDir(), p);
+            string stateCandidate = Path.Combine(GetAppDir(), p);
+            if (File.Exists(stateCandidate)) return stateCandidate;
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            if (!string.IsNullOrEmpty(baseDir))
+            {
+                string baseCandidate = Path.Combine(baseDir, p);
+                if (File.Exists(baseCandidate)) return baseCandidate;
+            }
+            return stateCandidate;
         }
 
         private static string MakeSafeSlug(string raw)
@@ -2459,7 +2373,7 @@ namespace EdgeDock
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, "Could not save configuration:\n" + ex.Message, _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
+                ShowModalMessage("Could not save configuration:\n" + ex.Message, _appTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             finally
             {
@@ -2738,6 +2652,7 @@ namespace EdgeDock
         private const ushort FOF_SILENT = 0x0004;
         private const ushort FOF_NOCONFIRMATION = 0x0010;
         private const ushort FOF_ALLOWUNDO = 0x0040;
+        private const ushort FOF_NOERRORUI = 0x0400;
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         private struct SHFILEOPSTRUCT
@@ -2758,14 +2673,15 @@ namespace EdgeDock
 
         private static void MoveToRecycleBin(string path)
         {
+            string fullPath = Path.GetFullPath(path).TrimEnd('\\', '/');
             SHFILEOPSTRUCT op = new SHFILEOPSTRUCT
             {
                 wFunc = FO_DELETE,
-                pFrom = path + "\0\0",
-                fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT
+                pFrom = fullPath + "\0\0",
+                fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
             };
             int rc = SHFileOperation(ref op);
-            if (rc != 0)
+            if (rc != 0 || op.fAnyOperationsAborted)
             {
                 throw new IOException("Could not move item to Recycle Bin (error code " + rc + ").");
             }

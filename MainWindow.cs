@@ -63,6 +63,7 @@ namespace EdgeDock
         private const int WM_DISPLAYCHANGE = 0x007E;
         private const int WM_DPICHANGED = 0x02E0;
         private const int WM_SETTINGCHANGE = 0x001A;
+        private const int SPI_SETWORKAREA = 0x002F;
         private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
         private const uint SWP_NOSIZE = 0x0001;
         private const uint SWP_NOMOVE = 0x0002;
@@ -74,6 +75,7 @@ namespace EdgeDock
         private const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
         private const uint FO_DELETE = 0x0003;
         private const ushort FOF_ALLOWUNDO = 0x0040;
+        private const ushort FOF_NOERRORUI = 0x0400;
 
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -92,6 +94,10 @@ namespace EdgeDock
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -167,7 +173,9 @@ namespace EdgeDock
         private bool _isDockVisible;
         private bool _isAnimatingOut;
         private bool _isModalOpen;
+        private int _modalDepth;
         private bool _isContextMenuOpen;
+        private volatile bool _isClosed;
         private bool _isLightTheme = true;
         private DateTime? _outsideSince;
         private DispatcherTimer _cursorTimer;
@@ -241,6 +249,7 @@ namespace EdgeDock
         private double _priScaleYVel = 0.0;
 
         private bool _isDraggingTile;
+        private bool _isSwappingTiles;
         private bool _priMouseDown;
         private bool _secMouseDown;
         private PrimaryTileRefs _draggedPrimaryRef;
@@ -325,11 +334,12 @@ namespace EdgeDock
 
             LostMouseCapture += delegate
             {
-                CancelTileDrag();
+                if (!_isSwappingTiles) CancelTileDrag();
             };
 
             Closed += delegate
             {
+                _isClosed = true;
                 if (_cursorTimer != null)
                 {
                     try { _cursorTimer.Stop(); } catch { }
@@ -362,14 +372,14 @@ namespace EdgeDock
                     try { joined = _captureThread.Join(1000); } catch { joined = false; }
                     if (joined) _captureThread = null;
                 }
-                if (_liveCapturer != null)
-                {
-                    try { _liveCapturer.Dispose(); }
-                    catch { }
-                    _liveCapturer = null;
-                }
                 if (joined)
                 {
+                    if (_liveCapturer != null)
+                    {
+                        try { _liveCapturer.Dispose(); }
+                        catch { }
+                        _liveCapturer = null;
+                    }
                     try { _captureGate.Dispose(); } catch { }
                 }
             };
@@ -434,14 +444,20 @@ namespace EdgeDock
                 _watcherDebounce.Tick += delegate
                 {
                     _watcherDebounce.Stop();
+                    if (_isClosed) return;
+                    if (_isDraggingTile || _isModalOpen || _isContextMenuOpen)
+                    {
+                        _watcherDebounce.Start();
+                        return;
+                    }
                     ReloadConfig();
                 };
 
                 _dockWatcher = new FileSystemWatcher(root)
                 {
                     IncludeSubdirectories = true,
-                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite,
-                    EnableRaisingEvents = true
+                    InternalBufferSize = 32768,
+                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite
                 };
                 _dockWatcher.Created += delegate { ScheduleFolderReload(); };
                 _dockWatcher.Deleted += delegate { ScheduleFolderReload(); };
@@ -454,6 +470,8 @@ namespace EdgeDock
                         ScheduleFolderReload();
                     }
                 };
+                _dockWatcher.Error += delegate { ScheduleFolderReload(); };
+                _dockWatcher.EnableRaisingEvents = true;
             }
             catch
             {
@@ -462,10 +480,12 @@ namespace EdgeDock
 
         private void ScheduleFolderReload()
         {
+            if (_isClosed) return;
             try
             {
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
+                    if (_isClosed) return;
                     if (_watcherDebounce != null)
                     {
                         _watcherDebounce.Stop();
@@ -516,20 +536,20 @@ namespace EdgeDock
         {
             PositionWindow();
             ShowDockAnimated();
-            if (_config.Categories.Count > 0)
+            if (_config != null && _config.Categories != null && _config.Categories.Count > 0)
             {
                 PrimaryTileRefs first = _primaryTiles.Count > 0 ? _primaryTiles[0] : null;
-                OnPrimaryCategoryHover(_config.Categories[0], first);
+                if (_config.Categories[0] != null) OnPrimaryCategoryHover(_config.Categories[0], first);
             }
         }
 
         public void ShowWelcomePeek()
         {
             ShowDockAnimated();
-            if (_config.Categories.Count > 0)
+            if (_config != null && _config.Categories != null && _config.Categories.Count > 0)
             {
                 PrimaryTileRefs first = _primaryTiles.Count > 0 ? _primaryTiles[0] : null;
-                OnPrimaryCategoryHover(_config.Categories[0], first);
+                if (_config.Categories[0] != null) OnPrimaryCategoryHover(_config.Categories[0], first);
             }
             _outsideSince = DateTime.UtcNow.AddSeconds(2.8);
         }
@@ -544,9 +564,9 @@ namespace EdgeDock
                     return new IntPtr(MA_NOACTIVATE);
                 }
             }
-            else if (msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED || msg == WM_SETTINGCHANGE)
+            else if (msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED || (msg == WM_SETTINGCHANGE && wParam == (IntPtr)SPI_SETWORKAREA))
             {
-                RefreshLayoutForDisplayChange();
+                Dispatcher.BeginInvoke(new Action(RefreshLayoutForDisplayChange), DispatcherPriority.Background);
             }
             return IntPtr.Zero;
         }
@@ -965,9 +985,11 @@ namespace EdgeDock
             _primaryItemsPanel.Children.Clear();
             _primaryTiles.Clear();
 
+            if (_config == null || _config.Categories == null) return;
             int priIdx = 0;
             foreach (DockCategory cat in _config.Categories)
             {
+                if (cat == null) continue;
                 DockCategory localCat = cat;
                 Color accent = ParseAccent(localCat.AccentHex);
 
@@ -1118,15 +1140,7 @@ namespace EdgeDock
                         Panel.SetZIndex(slot, 0);
                         refs.FloatOffset.Y = 0.0;
                         refs.TargetScale = 1.0;
-                        ConfigStore.Save(_config);
-                        try
-                        {
-                            if (ContextMenuRegistrar.IsEnabled())
-                            {
-                                ContextMenuRegistrar.Sync(_config, System.Reflection.Assembly.GetExecutingAssembly().Location);
-                            }
-                        }
-                        catch { }
+                        SaveConfigAndNotify();
                         e.Handled = true;
                         return;
                     }
@@ -1172,26 +1186,36 @@ namespace EdgeDock
 
             if (!string.IsNullOrWhiteSpace(cat.CustomIconPath))
             {
-                string rawCustom = cat.CustomIconPath.Trim();
-                string resolvedCustom = Path.IsPathRooted(rawCustom)
-                    ? rawCustom
-                    : Path.Combine(AppDomain.CurrentDomain.BaseDirectory, rawCustom);
-                BitmapSource shellBmp = IconExtractor.GetIcon(resolvedCustom, resolvedCustom);
-                if (shellBmp != null)
+                string rawCustom = cat.CustomIconPath.Trim().Trim('"');
+                if (!IconExtractor.IsUncPath(rawCustom))
                 {
-                    Image img = new Image
+                    string resolvedCustom = Path.IsPathRooted(rawCustom)
+                        ? rawCustom
+                        : Path.Combine(ConfigStore.GetStateDirectory(), rawCustom);
+                    if (!File.Exists(resolvedCustom) && !Path.IsPathRooted(rawCustom))
                     {
-                        Source = shellBmp,
-                        Width = 36,
-                        Height = 36,
-                        Stretch = Stretch.Uniform
-                    };
-                    RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
-                    return img;
+                        resolvedCustom = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, rawCustom);
+                    }
+                    if (!IconExtractor.IsUncPath(resolvedCustom))
+                    {
+                        BitmapSource shellBmp = IconExtractor.GetIcon(resolvedCustom, resolvedCustom);
+                        if (shellBmp != null)
+                        {
+                            Image img = new Image
+                            {
+                                Source = shellBmp,
+                                Width = 36,
+                                Height = 36,
+                                Stretch = Stretch.Uniform
+                            };
+                            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+                            return img;
+                        }
+                    }
                 }
             }
 
-            if (!string.IsNullOrWhiteSpace(cat.FolderPath))
+            if (!string.IsNullOrWhiteSpace(cat.FolderPath) && !IconExtractor.IsUncPath(cat.FolderPath))
             {
                 BitmapSource folderCustom = IconExtractor.TryExtractFolderCustomIcon(cat.FolderPath);
                 if (folderCustom != null)
@@ -1590,6 +1614,10 @@ namespace EdgeDock
             {
                 _secMouseDown = true;
                 sRef.CurrentScale = Math.Max(0.92, sRef.CurrentScale - 0.10);
+                if (parentCat != null && !string.IsNullOrWhiteSpace(parentCat.FolderPath))
+                {
+                    return;
+                }
                 secDragStartY = e.GetPosition(_secondaryItemsPanel).Y;
                 if (_longPressTimer != null) _longPressTimer.Stop();
                 _longPressTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(260) };
@@ -1643,7 +1671,7 @@ namespace EdgeDock
                     Panel.SetZIndex(card, 0);
                     sRef.FloatOffset.Y = 0.0;
                     sRef.TargetScale = 1.0;
-                    ConfigStore.Save(_config);
+                    SaveConfigAndNotify();
                     e.Handled = true;
                     return;
                 }
@@ -1669,8 +1697,17 @@ namespace EdgeDock
             _primaryTiles[j] = tmpRef;
 
             UIElement el = _primaryItemsPanel.Children[i];
-            _primaryItemsPanel.Children.RemoveAt(i);
-            _primaryItemsPanel.Children.Insert(j, el);
+            _isSwappingTiles = true;
+            try
+            {
+                _primaryItemsPanel.Children.RemoveAt(i);
+                _primaryItemsPanel.Children.Insert(j, el);
+                if (_isDraggingTile) el.CaptureMouse();
+            }
+            finally
+            {
+                _isSwappingTiles = false;
+            }
         }
 
         private void SwapSecondaryItems(DockCategory cat, int i, int j)
@@ -1699,8 +1736,41 @@ namespace EdgeDock
             }
 
             UIElement el = _secondaryItemsPanel.Children[i];
-            _secondaryItemsPanel.Children.RemoveAt(i);
-            _secondaryItemsPanel.Children.Insert(j, el);
+            _isSwappingTiles = true;
+            try
+            {
+                _secondaryItemsPanel.Children.RemoveAt(i);
+                _secondaryItemsPanel.Children.Insert(j, el);
+                if (_isDraggingTile) el.CaptureMouse();
+            }
+            finally
+            {
+                _isSwappingTiles = false;
+            }
+        }
+
+        private void BeginModal()
+        {
+            _modalDepth++;
+            _isModalOpen = true;
+            StopLiveBackdropStream();
+        }
+
+        private void EndModal()
+        {
+            if (_modalDepth > 0) _modalDepth--;
+            _isModalOpen = _modalDepth > 0;
+            ResumeAfterModalOrMenu();
+        }
+
+        private void ResumeAfterModalOrMenu()
+        {
+            _outsideSince = null;
+            if (_isDockVisible && !_isModalOpen && !_isContextMenuOpen && !_isClosed)
+            {
+                StartLiveBackdropStream();
+                EnsureRenderLoop();
+            }
         }
 
         private static bool ContainsArabic(string text)
@@ -1716,7 +1786,8 @@ namespace EdgeDock
 
         private void ShowOwnedMessage(string text, string caption, MessageBoxButton buttons, MessageBoxImage icon)
         {
-            _isModalOpen = true;
+            if (_isClosed) return;
+            BeginModal();
             try
             {
                 if (IsVisible) MessageBox.Show(this, text, caption, buttons, icon);
@@ -1724,8 +1795,7 @@ namespace EdgeDock
             }
             finally
             {
-                _isModalOpen = false;
-                _outsideSince = null;
+                EndModal();
             }
         }
 
@@ -1800,15 +1870,16 @@ namespace EdgeDock
             DockCategory cat = FindCategory(_activeCategoryId);
             if (cat == null) return;
 
-            _isModalOpen = true;
+            BeginModal();
             try
             {
                 AddItemDialog dlg = new AddItemDialog(cat.Name);
                 dlg.Owner = this;
-                dlg.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+                dlg.WindowStartupLocation = WindowStartupLocation.CenterScreen;
                 bool? ok = dlg.ShowDialog();
                 if (ok == true && dlg.ResultItem != null)
                 {
+                    if (cat.Items == null) cat.Items = new List<DockItem>();
                     cat.Items.Add(dlg.ResultItem);
                     SaveConfigAndNotify();
                     PopulateSecondaryFlyout(cat);
@@ -1816,22 +1887,23 @@ namespace EdgeDock
             }
             finally
             {
-                _isModalOpen = false;
-                _outsideSince = null;
+                EndModal();
             }
         }
 
         private void OnAddCategoryClicked()
         {
-            _isModalOpen = true;
+            BeginModal();
             try
             {
                 AddCategoryDialog dlg = new AddCategoryDialog();
                 dlg.Owner = this;
-                dlg.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+                dlg.WindowStartupLocation = WindowStartupLocation.CenterScreen;
                 bool? ok = dlg.ShowDialog();
                 if (ok == true && dlg.ResultCategory != null)
                 {
+                    if (_config == null) _config = new DockConfig();
+                    if (_config.Categories == null) _config.Categories = new List<DockCategory>();
                     _config.Categories.Add(dlg.ResultCategory);
                     SaveConfigAndNotify();
                     PopulatePrimaryRail();
@@ -1840,16 +1912,25 @@ namespace EdgeDock
             }
             finally
             {
-                _isModalOpen = false;
-                _outsideSince = null;
+                EndModal();
             }
         }
 
         private ContextMenu CreateCategoryContextMenu(DockCategory cat)
         {
             ContextMenu cm = new ContextMenu();
-            cm.Opened += delegate { _isContextMenuOpen = true; };
-            cm.Closed += delegate { _isContextMenuOpen = false; _outsideSince = null; };
+            cm.Opened += delegate
+            {
+                _isContextMenuOpen = true;
+                StopLiveBackdropStream();
+                IntPtr hwnd = GetDockHandle();
+                if (hwnd != IntPtr.Zero) SetForegroundWindow(hwnd);
+            };
+            cm.Closed += delegate
+            {
+                _isContextMenuOpen = false;
+                ResumeAfterModalOrMenu();
+            };
 
             if (!string.IsNullOrWhiteSpace(cat.DirectActionPath))
             {
@@ -1862,9 +1943,9 @@ namespace EdgeDock
                     MenuItem emptyBin = new MenuItem { Header = "Empty Recycle Bin" };
                     emptyBin.Click += delegate
                     {
-                        _isModalOpen = true;
+                        BeginModal();
                         try { SHEmptyRecycleBin(GetDockHandle(), null, 0); }
-                        finally { _isModalOpen = false; _outsideSince = null; }
+                        finally { EndModal(); }
                     };
                     cm.Items.Add(emptyBin);
                 }
@@ -1883,12 +1964,12 @@ namespace EdgeDock
             MenuItem rename = new MenuItem { Header = "Rename" };
             rename.Click += delegate
             {
-                _isModalOpen = true;
+                BeginModal();
                 try
                 {
                     RenameDialog dlg = new RenameDialog(cat.Name);
                     dlg.Owner = this;
-                    dlg.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+                    dlg.WindowStartupLocation = WindowStartupLocation.CenterScreen;
                     if (dlg.ShowDialog() == true)
                     {
                         cat.Name = dlg.NewName;
@@ -1899,8 +1980,7 @@ namespace EdgeDock
                 }
                 finally
                 {
-                    _isModalOpen = false;
-                    _outsideSince = null;
+                    EndModal();
                 }
             };
             cm.Items.Add(rename);
@@ -1908,7 +1988,7 @@ namespace EdgeDock
             MenuItem remove = new MenuItem { Header = "Remove Section" };
             remove.Click += delegate
             {
-                if (_config.Categories.Count <= 1)
+                if (_config == null || _config.Categories == null || _config.Categories.Count <= 1)
                 {
                     ShowOwnedMessage("Keep at least one section in the dock.", "Dockly", MessageBoxButton.OK, MessageBoxImage.Information);
                     return;
@@ -1945,21 +2025,35 @@ namespace EdgeDock
         private ContextMenu CreateItemContextMenu(DockCategory cat, DockItem item)
         {
             ContextMenu cm = new ContextMenu();
-            cm.Opened += delegate { _isContextMenuOpen = true; };
-            cm.Closed += delegate { _isContextMenuOpen = false; _outsideSince = null; };
+            cm.Opened += delegate
+            {
+                _isContextMenuOpen = true;
+                StopLiveBackdropStream();
+                IntPtr hwnd = GetDockHandle();
+                if (hwnd != IntPtr.Zero) SetForegroundWindow(hwnd);
+            };
+            cm.Closed += delegate
+            {
+                _isContextMenuOpen = false;
+                ResumeAfterModalOrMenu();
+            };
 
             MenuItem open = new MenuItem { Header = "Open" };
             open.Click += delegate { LaunchItem(item.Path); };
             cm.Items.Add(open);
 
-            if (!IconExtractor.IsWebUrl(item.Path) && (File.Exists(item.Path) || Directory.Exists(item.Path)))
+            if (!string.IsNullOrWhiteSpace(item.Path) &&
+                !IconExtractor.IsWebUrl(item.Path) &&
+                !IconExtractor.IsUncPath(item.Path) &&
+                item.Path.IndexOf('"') < 0 &&
+                (File.Exists(item.Path) || Directory.Exists(item.Path)))
             {
                 MenuItem openLoc = new MenuItem { Header = "Open File Location" };
                 openLoc.Click += delegate
                 {
                     try
                     {
-                        Process.Start("explorer.exe", "/select,\"" + item.Path + "\"");
+                        using (Process p = Process.Start("explorer.exe", "/select,\"" + item.Path + "\"")) { }
                         HideDockImmediate();
                     }
                     catch { }
@@ -1970,12 +2064,12 @@ namespace EdgeDock
             MenuItem rename = new MenuItem { Header = "Rename" };
             rename.Click += delegate
             {
-                _isModalOpen = true;
+                BeginModal();
                 try
                 {
                     RenameDialog dlg = new RenameDialog(item.Name);
                     dlg.Owner = this;
-                    dlg.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+                    dlg.WindowStartupLocation = WindowStartupLocation.CenterScreen;
                     if (dlg.ShowDialog() == true)
                     {
                         item.Name = dlg.NewName;
@@ -1985,13 +2079,12 @@ namespace EdgeDock
                 }
                 finally
                 {
-                    _isModalOpen = false;
-                    _outsideSince = null;
+                    EndModal();
                 }
             };
             cm.Items.Add(rename);
 
-            if (cat.Items.Contains(item))
+            if (cat != null && cat.Items != null && cat.Items.Contains(item))
             {
                 MenuItem remove = new MenuItem { Header = "Remove from Dock" };
                 remove.Click += delegate
@@ -2008,27 +2101,38 @@ namespace EdgeDock
 
         private void OnRecycleBinDrop(object sender, DragEventArgs e)
         {
-            if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+            e.Handled = true;
+            if (e.Data == null || !e.Data.GetDataPresent(DataFormats.FileDrop)) return;
             string[] paths = e.Data.GetData(DataFormats.FileDrop) as string[];
             if (paths == null || paths.Length == 0) return;
 
+            List<string> cleanPaths = new List<string>(paths.Length);
+            for (int i = 0; i < paths.Length; i++)
+            {
+                if (!string.IsNullOrWhiteSpace(paths[i]))
+                {
+                    cleanPaths.Add(paths[i].Trim());
+                }
+            }
+            if (cleanPaths.Count == 0) return;
+
             // Safely send dropped files to Windows Recycle Bin (FOF_ALLOWUNDO, standard confirmation)
-            string multiNull = string.Join("\0", paths) + "\0\0";
+            string multiNull = string.Join("\0", cleanPaths.ToArray()) + "\0\0";
             SHFILEOPSTRUCT op = new SHFILEOPSTRUCT
             {
+                hwnd = GetDockHandle(),
                 wFunc = FO_DELETE,
                 pFrom = multiNull,
-                fFlags = FOF_ALLOWUNDO
+                fFlags = (ushort)(FOF_ALLOWUNDO | FOF_NOERRORUI)
             };
-            _isModalOpen = true;
+            BeginModal();
             try
             {
                 SHFileOperation(ref op);
             }
             finally
             {
-                _isModalOpen = false;
-                _outsideSince = null;
+                EndModal();
             }
         }
 
@@ -2043,20 +2147,22 @@ namespace EdgeDock
 
         private void OnSecondaryDrop(object sender, DragEventArgs e)
         {
-            if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+            e.Handled = true;
+            if (e.Data == null || !e.Data.GetDataPresent(DataFormats.FileDrop)) return;
             DockCategory cat = FindCategory(_activeCategoryId);
             if (cat == null) return;
 
             string[] paths = e.Data.GetData(DataFormats.FileDrop) as string[];
             if (paths == null || paths.Length == 0) return;
 
+            if (cat.Items == null) cat.Items = new List<DockItem>();
             foreach (string p in paths)
             {
-                if (string.IsNullOrWhiteSpace(p)) continue;
+                if (string.IsNullOrWhiteSpace(p) || IconExtractor.IsUncPath(p)) continue;
                 cat.Items.Add(new DockItem
                 {
                     Name = ConfigStore.CleanDisplayName(p),
-                    Path = p
+                    Path = p.Trim()
                 });
             }
             SaveConfigAndNotify();
@@ -2074,22 +2180,28 @@ namespace EdgeDock
 
         private void OnPrimaryDrop(object sender, DragEventArgs e)
         {
-            if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+            e.Handled = true;
+            if (e.Data == null || !e.Data.GetDataPresent(DataFormats.FileDrop)) return;
             string[] paths = e.Data.GetData(DataFormats.FileDrop) as string[];
             if (paths == null || paths.Length == 0) return;
+
+            if (_config == null) _config = new DockConfig();
+            if (_config.Categories == null) _config.Categories = new List<DockCategory>();
 
             DockCategory created = null;
             foreach (string p in paths)
             {
-                if (Directory.Exists(p))
+                if (string.IsNullOrWhiteSpace(p) || IconExtractor.IsUncPath(p)) continue;
+                string cleanDir = p.Trim();
+                if (Directory.Exists(cleanDir))
                 {
                     created = new DockCategory
                     {
                         Id = Guid.NewGuid().ToString("N"),
-                        Name = new DirectoryInfo(p).Name,
+                        Name = ConfigStore.CleanDisplayName(cleanDir),
                         Glyph = "\uE8F1",
                         AccentHex = "#38BDF8",
-                        FolderPath = p
+                        FolderPath = cleanDir
                     };
                     _config.Categories.Add(created);
                 }
@@ -2105,10 +2217,10 @@ namespace EdgeDock
 
         private DockCategory FindCategory(string id)
         {
-            if (string.IsNullOrEmpty(id)) return null;
+            if (string.IsNullOrEmpty(id) || _config == null || _config.Categories == null) return null;
             foreach (DockCategory c in _config.Categories)
             {
-                if (string.Equals(c.Id, id, StringComparison.Ordinal)) return c;
+                if (c != null && string.Equals(c.Id, id, StringComparison.Ordinal)) return c;
             }
             return null;
         }
@@ -2355,13 +2467,6 @@ namespace EdgeDock
         {
             try
             {
-                int quns;
-                if (SHQueryUserNotificationState(out quns) == 0)
-                {
-                    // QUNS_BUSY (2), QUNS_RUNNING_D3D_FULL_SCREEN (3), QUNS_PRESENTATION_MODE (4), QUNS_APP (6)
-                    if (quns == 2 || quns == 3 || quns == 4 || quns == 6) return true;
-                }
-
                 IntPtr fg = GetForegroundWindow();
                 if (fg == IntPtr.Zero || fg == GetDockHandle()) return false;
 
@@ -2379,8 +2484,28 @@ namespace EdgeDock
                 }
 
                 IntPtr fgMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-                IntPtr dockMon = MonitorFromPoint(new POINT { X = Math.Max(0, screenW - 2), Y = Math.Max(0, screenH / 2) }, MONITOR_DEFAULTTONEAREST);
+                IntPtr dockHandle = GetDockHandle();
+                IntPtr dockMon = dockHandle != IntPtr.Zero
+                    ? MonitorFromWindow(dockHandle, MONITOR_DEFAULTTONEAREST)
+                    : IntPtr.Zero;
+                if (dockMon == IntPtr.Zero)
+                {
+                    dockMon = MonitorFromPoint(new POINT { X = Math.Max(0, screenW - 2), Y = Math.Max(0, screenH / 2) }, MONITOR_DEFAULTTONEAREST);
+                }
                 if (fgMon == IntPtr.Zero || fgMon != dockMon) return false;
+
+                int quns;
+                if (SHQueryUserNotificationState(out quns) == 0)
+                {
+                    // Only QUNS_RUNNING_D3D_FULL_SCREEN (3) and QUNS_PRESENTATION_MODE (4) suppress on the same monitor
+                    if (quns == 3 || quns == 4) return true;
+                }
+
+                // Skip standard titled windows (e.g. maximized desktop apps with WS_CAPTION)
+                if ((GetWindowLong(fg, -16) & 0x00C00000) == 0x00C00000)
+                {
+                    return false;
+                }
 
                 MONITORINFO mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
                 RECT wr;
@@ -2400,7 +2525,7 @@ namespace EdgeDock
 
         private void OnCursorTimerTick(object sender, EventArgs e)
         {
-            if (!_dockEnabled || _isModalOpen || _isContextMenuOpen) return;
+            if (!_dockEnabled || _isModalOpen || _isContextMenuOpen || _isClosed) return;
 
             POINT pt;
             if (!GetCursorPos(out pt)) return;
@@ -2440,7 +2565,14 @@ namespace EdgeDock
                 return;
             }
 
-            if (_isAnimatingOut) return;
+            if (_isAnimatingOut)
+            {
+                if (IsPointOverDock(pt, screenW, minY, maxY))
+                {
+                    ShowDockAnimated();
+                }
+                return;
+            }
             if (_isDraggingTile) return;
 
             bool inside = IsPointOverDock(pt, screenW, minY, maxY);
@@ -2473,7 +2605,9 @@ namespace EdgeDock
 
         private void GetPrimaryTriggerBounds(int screenH, out double minY, out double maxY)
         {
-            double dpiY = 1.0;
+            double dpiY = (SystemParameters.PrimaryScreenHeight > 0 && screenH > 0)
+                ? (screenH / SystemParameters.PrimaryScreenHeight)
+                : 1.0;
             try
             {
                 PresentationSource src = PresentationSource.FromVisual(this);
@@ -2490,28 +2624,44 @@ namespace EdgeDock
                 : Math.Max(220.0, ((_config != null && _config.Categories != null) ? _config.Categories.Count : 4) * 64.0 + 84.0);
             double hPx = hDip * dpiY;
             double half = hPx * 0.5 + 34.0 * dpiY;
-            double center = screenH * 0.5;
+            Rect wa = SystemParameters.WorkArea;
+            double waTopPx = wa.Top * dpiY;
+            double waBotPx = wa.Bottom > wa.Top ? wa.Bottom * dpiY : screenH;
+            double center = (waTopPx + waBotPx) * 0.5;
             double marginPx = 70.0 * dpiY;
-            minY = Math.Max(marginPx, center - half);
-            maxY = Math.Min(screenH - marginPx, center + half);
+            minY = Math.Max(waTopPx + marginPx, center - half);
+            maxY = Math.Min(waBotPx - marginPx, center + half);
+            if (maxY < minY)
+            {
+                double mid = center;
+                minY = Math.Max(0, mid - 40.0 * dpiY);
+                maxY = Math.Min(screenH, mid + 40.0 * dpiY);
+            }
         }
 
         private bool IsPointOverDock(POINT screenPt, int screenW, double minY, double maxY)
         {
-            if (screenPt.X >= screenW - 10 && screenPt.X <= screenW + 10 &&
+            if (screenPt.X >= screenW - 10 && screenPt.X <= screenW &&
                 screenPt.Y >= minY - 40.0 && screenPt.Y <= maxY + 40.0)
                 return true;
 
-            PresentationSource src = PresentationSource.FromVisual(this);
-            if (src == null || src.CompositionTarget == null) return false;
-
-            Point dipPt = PointFromScreen(new Point(screenPt.X, screenPt.Y));
-            double pad = 16.0;
-            if (IsInsideElement(dipPt, _primaryCapsule, pad)) return true;
-            if (_secondaryCapsule.Visibility == Visibility.Visible)
+            try
             {
-                if (IsInsideElement(dipPt, _secondaryCapsule, pad)) return true;
-                if (IsInsideElement(dipPt, _hoverBridge, pad)) return true;
+                PresentationSource src = PresentationSource.FromVisual(this);
+                if (src == null || src.CompositionTarget == null) return false;
+
+                Point dipPt = PointFromScreen(new Point(screenPt.X, screenPt.Y));
+                double pad = 16.0;
+                if (IsInsideElement(dipPt, _primaryCapsule, pad)) return true;
+                if (_secondaryCapsule.Visibility == Visibility.Visible)
+                {
+                    if (IsInsideElement(dipPt, _secondaryCapsule, pad)) return true;
+                    if (IsInsideElement(dipPt, _hoverBridge, pad)) return true;
+                }
+            }
+            catch
+            {
+                return false;
             }
             return false;
         }
@@ -2521,13 +2671,20 @@ namespace EdgeDock
             if (el == null || el.Visibility != Visibility.Visible || el.ActualWidth <= 0 || el.ActualHeight <= 0)
                 return false;
 
-            Point topLeft = el.TransformToAncestor(this).Transform(new Point(0, 0));
-            Rect r = new Rect(
-                topLeft.X - pad,
-                topLeft.Y - pad,
-                el.ActualWidth + pad * 2,
-                el.ActualHeight + pad * 2);
-            return r.Contains(windowDipPt);
+            try
+            {
+                Point topLeft = el.TransformToAncestor(this).Transform(new Point(0, 0));
+                Rect r = new Rect(
+                    topLeft.X - pad,
+                    topLeft.Y - pad,
+                    el.ActualWidth + pad * 2,
+                    el.ActualHeight + pad * 2);
+                return r.Contains(windowDipPt);
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private void RefreshLiveBackdropAndTheme()
@@ -2651,7 +2808,7 @@ namespace EdgeDock
 
         private void StartLiveBackdropStream()
         {
-            if (!_liveBackdropEnabled) return;
+            if (!_liveBackdropEnabled || _isClosed) return;
             UpdateCaptureBounds();
             if (_liveCapturer == null)
             {
@@ -2668,20 +2825,32 @@ namespace EdgeDock
                 };
                 _captureThread.Start();
             }
-            _captureGate.Set();
+            try { _captureGate.Set(); } catch (ObjectDisposedException) { }
         }
 
         private void StopLiveBackdropStream()
         {
-            _captureGate.Reset();
+            if (_isClosed) return;
+            try { _captureGate.Reset(); } catch (ObjectDisposedException) { }
         }
 
         private void LiveCaptureLoop()
         {
-            while (!_captureStopRequested)
+            while (!_captureStopRequested && !_isClosed)
             {
-                _captureGate.Wait();
-                if (_captureStopRequested) break;
+                try
+                {
+                    _captureGate.Wait();
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch
+                {
+                    break;
+                }
+                if (_captureStopRequested || _isClosed) break;
 
                 int xPx, yPx, wPx, hPx;
                 double dipW, dipH;
@@ -2919,12 +3088,16 @@ namespace EdgeDock
             _secSlideX = 0.0;
             _secOpacity = 1.0;
 
-            TranslateTransform priTt = _primaryCapsule.RenderTransform as TranslateTransform;
-            if (priTt != null) priTt.X = 0;
+            if (_priTranslate != null) _priTranslate.X = 0.0;
+            if (_priDropScale != null)
+            {
+                _priDropScale.ScaleX = 1.0;
+                _priDropScale.ScaleY = 1.0;
+            }
             TranslateTransform secTt = _secondaryCapsule.RenderTransform as TranslateTransform;
             if (secTt != null) secTt.X = 0;
 
-            if (_config.Categories.Count > 0)
+            if (_config != null && _config.Categories != null && _config.Categories.Count > 0 && _config.Categories[0] != null)
             {
                 DockCategory active = _config.Categories[0];
                 _activeCategoryId = active.Id;
@@ -2981,67 +3154,77 @@ namespace EdgeDock
 
             _rootGrid.Children.Remove(_dockContainer);
             backdrop.Children.Add(_dockContainer);
-            backdrop.Measure(new Size(backdrop.Width, backdrop.Height));
-            backdrop.Arrange(new Rect(0, 0, backdrop.Width, backdrop.Height));
-            backdrop.UpdateLayout();
-
-            double priY = 46.0;
-            if (_primaryTiles.Count > 0 && _primaryCapsule.ActualHeight > 0)
-            {
-                Point p = _primaryTiles[0].SlotGrid.TransformToAncestor(_primaryCapsule).Transform(
-                    new Point(0, _primaryTiles[0].SlotGrid.ActualHeight * 0.5));
-                priY = p.Y;
-                _floatingPillTransform.X = 0.0;
-                _floatingPillTransform.Y = priY;
-            }
-
             try
             {
-                if (mockBackdrop != null)
-                {
-                    Point pp = _primaryCapsule.TransformToAncestor(backdrop).Transform(new Point(0, 0));
-                    _primaryCapsule.SetBackdropData(
-                        mockBackdrop, mockW, mockH,
-                        new Rect(pp.X, pp.Y, _primaryCapsule.ActualWidth, _primaryCapsule.ActualHeight));
+                backdrop.Measure(new Size(backdrop.Width, backdrop.Height));
+                backdrop.Arrange(new Rect(0, 0, backdrop.Width, backdrop.Height));
+                backdrop.UpdateLayout();
 
-                    Point sp = _secondaryCapsule.TransformToAncestor(backdrop).Transform(new Point(0, 0));
-                    _secondaryCapsule.SetBackdropData(
-                        mockBackdrop, mockW, mockH,
-                        new Rect(sp.X, sp.Y, _secondaryCapsule.ActualWidth, _secondaryCapsule.ActualHeight));
-                }
-
-                // Render live waving crystal water droplets!
-                _primaryCapsule.RenderFrame(1.4, priY, 6.0, true);
-                if (_secondaryCapsule.ActualHeight > 0)
+                double priY = 46.0;
+                if (_primaryTiles.Count > 0 && _primaryCapsule.ActualHeight > 0)
                 {
-                    double secY = 140.0;
-                    if (_secondaryTiles.Count > 2)
+                    try
                     {
-                        Point sp2 = _secondaryTiles[2].Card.TransformToAncestor(_secondaryCapsule).Transform(
-                            new Point(0, _secondaryTiles[2].Card.ActualHeight * 0.5));
-                        secY = sp2.Y;
+                        Point p = _primaryTiles[0].SlotGrid.TransformToAncestor(_primaryCapsule).Transform(
+                            new Point(0, _primaryTiles[0].SlotGrid.ActualHeight * 0.5));
+                        priY = p.Y;
+                        _floatingPillTransform.X = 0.0;
+                        _floatingPillTransform.Y = priY;
                     }
-                    _secondaryCapsule.RenderFrame(3.1, secY, 4.5, true);
+                    catch { }
+                }
+
+                try
+                {
+                    if (mockBackdrop != null)
+                    {
+                        Point pp = _primaryCapsule.TransformToAncestor(backdrop).Transform(new Point(0, 0));
+                        _primaryCapsule.SetBackdropData(
+                            mockBackdrop, mockW, mockH,
+                            new Rect(pp.X, pp.Y, _primaryCapsule.ActualWidth, _primaryCapsule.ActualHeight));
+
+                        Point sp = _secondaryCapsule.TransformToAncestor(backdrop).Transform(new Point(0, 0));
+                        _secondaryCapsule.SetBackdropData(
+                            mockBackdrop, mockW, mockH,
+                            new Rect(sp.X, sp.Y, _secondaryCapsule.ActualWidth, _secondaryCapsule.ActualHeight));
+                    }
+
+                    // Render live waving crystal water droplets!
+                    _primaryCapsule.RenderFrame(1.4, priY, 6.0, true);
+                    if (_secondaryCapsule.ActualHeight > 0)
+                    {
+                        double secY = 140.0;
+                        if (_secondaryTiles.Count > 2)
+                        {
+                            Point sp2 = _secondaryTiles[2].Card.TransformToAncestor(_secondaryCapsule).Transform(
+                                new Point(0, _secondaryTiles[2].Card.ActualHeight * 0.5));
+                            secY = sp2.Y;
+                        }
+                        _secondaryCapsule.RenderFrame(3.1, secY, 4.5, true);
+                    }
+                }
+                catch { }
+
+                backdrop.UpdateLayout();
+
+                int pxW = (int)(backdrop.Width * 2);
+                int pxH = (int)(backdrop.Height * 2);
+                RenderTargetBitmap rtb = new RenderTargetBitmap(pxW, pxH, 192, 192, PixelFormats.Pbgra32);
+                rtb.Render(backdrop);
+
+                PngBitmapEncoder encoder = new PngBitmapEncoder();
+                encoder.Frames.Add(BitmapFrame.Create(rtb));
+                using (FileStream fs = new FileStream(outPath, FileMode.Create, FileAccess.Write))
+                {
+                    encoder.Save(fs);
                 }
             }
-            catch { }
-
-            backdrop.UpdateLayout();
-
-            int pxW = (int)(backdrop.Width * 2);
-            int pxH = (int)(backdrop.Height * 2);
-            RenderTargetBitmap rtb = new RenderTargetBitmap(pxW, pxH, 192, 192, PixelFormats.Pbgra32);
-            rtb.Render(backdrop);
-
-            PngBitmapEncoder encoder = new PngBitmapEncoder();
-            encoder.Frames.Add(BitmapFrame.Create(rtb));
-            using (FileStream fs = new FileStream(outPath, FileMode.Create, FileAccess.Write))
+            finally
             {
-                encoder.Save(fs);
+                if (backdrop.Children.Contains(_dockContainer)) backdrop.Children.Remove(_dockContainer);
+                if (!_rootGrid.Children.Contains(_dockContainer)) _rootGrid.Children.Add(_dockContainer);
+                if (!_isClosed && _cursorTimer != null) _cursorTimer.Start();
             }
-
-            backdrop.Children.Remove(_dockContainer);
-            _rootGrid.Children.Add(_dockContainer);
         }
     }
 }
