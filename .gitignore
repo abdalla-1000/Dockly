@@ -1,0 +1,25 @@
+﻿# User / machine state
+config.json
+.context_menu_initialized
+.startup_initialized
+.wallpaper_applied
+.last_added.txt
+*.user
+*.suo
+
+# Build & release packaging outputs
+Dockly.exe
+Dockly-Shareable/
+Dockly-Shareable.zip
+
+# Temporary & capture artifacts
+docs/clips/
+*.mp4
+*.tmp
+*.log
+
+# IDE, build intermediates & secrets
+bin/
+obj/
+.vs/
+.env
